@@ -159,7 +159,8 @@ DB instead of reverse-engineering one.
 ```
 
 Options for `row` / `insert` / `patch` / `column`:
-- `:keys`: `:qualified` (`:users/email`), `:unqualified` (`:email`) or `(fn [column] key)`.
+- `:keys`: `:qualified` (`:users/email`), `:unqualified` (`:email`), `:kebab`
+  (`:users/created-at`), `:unqualified-kebab` (`:created-at`) or `(fn [column] key)`.
 - `:closed?`: closed or open map.
 - `:only` / `:exclude`: pick columns by var or name.
 - `:overrides`: `{column schema}`, e.g. a real schema for a jsonb column.
@@ -215,6 +216,9 @@ integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
   even when it is aliased: `m.email AS manager` → `:users/manager`. Other
   expressions use their alias, unqualified. When two columns map to the same key,
   the later one wins, as in next.jdbc (e.g. a self join without aliases).
+- An unaliased expression is named as PostgreSQL names it: a function call
+  after the function (`:count`, `:max`, `:coalesce`, `:exists`, `:case`), a
+  scalar subquery after its column, anything else `:?column?`.
 - An alias is the label HoneySQL renders: `(q/as x :row-count)` is `AS row_count`, so
   its key is `:row_count` (and `:row-count` with a kebab builder).
 - `{:keys :unqualified}` matches the `as-unqualified-maps` builders, `:kebab` and
@@ -253,5 +257,6 @@ integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
 6. Later:
    - FK-aware graph generation (a user, its orders and their items);
    - named registry schemas (`::users/row`);
-   - a reitit/OpenAPI example;
-   - kebab-case keys with a matching row builder.
+   - a reitit/OpenAPI example.
+7. ✅ Kebab-case keys: `:keys :kebab` / `:unqualified-kebab` for row and result
+   schemas, matching next.jdbc's kebab builders.

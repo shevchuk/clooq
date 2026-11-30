@@ -319,10 +319,12 @@
       ([:sum :real] [:sum :double] [:avg :real] [:avg :double]) :double
       :any)))
 
-(defn- subquery-info [q optional]
+(defn- subquery-info
+  "A scalar subquery: its single column, nilable, named like that column."
+  [q optional]
   (let [entries (-> (expr-info q optional) :entries)]
     (if (= 1 (count entries))
-      (let [[_ info] (first entries)] (assoc info :nullable? true :column nil))
+      (let [[k info] (first entries)] (assoc info :nullable? true :column nil :label (name k)))
       {:form :any :nullable? true})))
 
 (defn- sql-label
@@ -330,6 +332,24 @@
   row_count, and that is the key next.jdbc builds from."
   [alias]
   (str/replace (name alias) "-" "_"))
+
+(def ^:private keyword-operators
+  "HoneySQL expression heads that are not function calls."
+  #{:and :or :not :like :ilike :not-like :not-ilike :in :not-in :between :not-between
+    :is :is-not :raw :lift :inline :param :distinct :similar-to :not-similar-to
+    :regexp :at-time-zone :escape :filter :within-group :over :nest :dot :entity :alias})
+
+(defn- pg-column-name
+  "The name PostgreSQL gives an unaliased expression column: a function call
+  (also COUNT, COALESCE, EXISTS, CASE, ARRAY) is named after the function, a
+  cast of a column after the column; nil for ?column?."
+  [e]
+  (when (and (vector? e) (keyword? (first e)))
+    (let [op (first e)]
+      (cond
+        (= :cast op) (when (s/column? (second e)) (:name (second e)))
+        (keyword-operators op) nil
+        (re-matches #"[A-Za-z_][A-Za-z0-9_-]*" (name op)) (str/lower-case (sql-label op))))))
 
 (defn- expr-info
   "{:form malli-form :nullable? bool :column Column-or-nil} for a select
@@ -360,6 +380,8 @@
                                      (and (keyword? e) (re-find #"\." (name e)))
                                      (let [[t c] (str/split (name e) #"\." 2)] (keyword t c))
                                      (keyword? e) e
+                                     (:label info) (keyword (:label info))
+                                     (pg-column-name e) (keyword (pg-column-name e))
                                      :else (keyword "?column?"))]]
                     [k info]))}
                {:form :any :nullable? true})

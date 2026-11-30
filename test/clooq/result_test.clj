@@ -106,6 +106,16 @@
   (testing ":keys as a function of the qualified key"
     (is (= [:EMAIL] (map first (entries (q/select [u-email] (q/from users))
                                         {:keys #(keyword (clojure.string/upper-case (name %)))})))))
+  (testing "unaliased expressions get the column name PostgreSQL gives them"
+    (is (= [:count :max :now :coalesce :exists :case :?column?]
+           (map first (entries (q/select [(q/count) (q/max u-age) (q/call :now) (q/coalesce u-age 0)
+                                          (q/exists (q/select [o-id] (q/from orders)))
+                                          [[:case [:> u-age 1] 1 :else 2]]
+                                          [[:+ u-age 1]] (q/> u-age 1)]
+                                         (q/from users) (q/group-by u-age)))))
+        "(two ?column? entries: the later one wins, as in next.jdbc)")
+    (is (= [:max] (map first (entries (q/select [(q/select [(q/max o-total)] (q/from orders))] (q/from users)))))
+        "a scalar subquery is named after its column"))
   (testing "raw HoneySQL keywords: qualified keys, unknown type"
     (is (= {:users/email :any :email :any}
            (entry-map {:select [:users.email :email] :from [:users]})))))

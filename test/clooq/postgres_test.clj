@@ -249,6 +249,11 @@
               (is (= #{:created-at :e-mail :invoice-count}
                      (set (keys (first (q/execute! tx q {:builder-fn (ct/builder rs/as-unqualified-kebab-maps)
                                                          :validate? true :keys :unqualified-kebab}))))))))
+          (testing "unaliased expressions are keyed as PostgreSQL names them"
+            (is (= #{:count :max :pg_advisory_xact_lock}
+                   (set (keys (q/execute-one! tx (q/select [(q/count) (q/max (u "age")) (q/call :pg_advisory_xact_lock 7)]
+                                                           (q/from users) (q/where (q/in (u "id") ids)))
+                                              (assoc opts :keys :unqualified :builder-fn ct/as-unqualified-maps)))))))
           (testing "execute-one! with no row returns nil and validates"
             (is (nil? (q/execute-one! tx (q/select [(u "email")] (q/from users) (q/where (q/= (u "id") -1)))
                                       opts)))))))))
