@@ -178,6 +178,66 @@
           (is (= (count rows)
                  (:next.jdbc/update-count (q/execute-one! tx (q/insert-into users rows))))))))))
 
+(deftest postgres-results-match-inferred-schemas
+  (when *ds*
+    (let [{:keys [tables]} (introspect/introspect *ds* {:schemas ["public" "billing"]})
+          table    (fn [n] (s/table (first (filter #(= n (:name %)) tables))))
+          users    (table "users")
+          invoices (table "invoices")
+          all      (table "all_types")
+          u        #(s/col users %)
+          i        #(s/col invoices %)
+          opts     {:builder-fn ct/as-maps :validate? true}]
+      (jdbc/with-transaction [tx *ds* {:rollback-only true}]
+        (let [ids (mapv :users/id (q/execute! tx (q/insert-into users [{(u "email") "r1@x.io" (u "age") 20}
+                                                                       {(u "email") "r2@x.io"}
+                                                                       {(u "email") "r3@x.io" (u "profile") {:a 1}}]
+                                                                (q/returning (u "id")))))]
+          (q/execute! tx (q/insert-into invoices [{:user_id (first ids) :amount 10M :history ["active" nil]}
+                                                  {:user_id (first ids) :amount 5.5M}]))
+          (q/execute! tx (q/insert-into all (cg/sample-rows all 20 {:optional :all :seed 3})))
+          (testing "LEFT JOIN with users that have no invoices (NULL columns)"
+            (let [rows (q/execute! tx (q/select [(u "email") (u "status") (u "tags") (u "profile")
+                                                 (i "amount") (i "state") (i "history") (i "issued_on")]
+                                                (q/from users)
+                                                (q/left-join invoices (q/on-fk invoices users))
+                                                (q/where (q/in (u "id") ids)))
+                                   opts)]
+              (is (= 4 (count rows)))
+              (is (some #(nil? (:invoices/amount %)) rows))))
+          (testing "aggregates: COUNT bigint, SUM numeric, AVG int -> numeric, MAX timestamptz"
+            (let [rows (q/execute! tx (q/select [(u "email")
+                                                 (q/as (q/count (i "id")) :n)
+                                                 (q/as (q/sum (i "amount")) :total)
+                                                 (q/as (q/avg (u "age")) :avg_age)
+                                                 (q/as (q/max (u "created_at")) :seen)]
+                                                (q/from users)
+                                                (q/left-join invoices (q/on-fk invoices users))
+                                                (q/where (q/in (u "id") ids))
+                                                (q/group-by (u "email")))
+                                   opts)]
+              (is (= 3 (count rows)))
+              (is (= #{0 2} (set (map :n rows))))))
+          (testing "scalar subquery, EXISTS and a boolean expression"
+            (is (= 3 (count (q/execute! tx (q/select [(u "email")
+                                                      (q/as (q/select [(q/max (i "amount"))] (q/from invoices)
+                                                                      (q/where (q/= (i "user_id") (u "id"))))
+                                                            :top)
+                                                      (q/as (q/exists (q/select [1] (q/from invoices)
+                                                                                (q/where (q/= (i "user_id") (u "id")))))
+                                                            :has_invoices)
+                                                      (q/as (q/> (u "age") 18) :adult)]
+                                                     (q/from users)
+                                                     (q/where (q/in (u "id") ids)))
+                                        opts)))))
+          (testing "every type, generated data, unqualified keys"
+            (is (<= 20 (count (q/execute! tx (q/select all (q/from all))
+                                         {:builder-fn ct/as-unqualified-maps :validate? true
+                                          :keys :unqualified})))))
+          (testing "execute-one! with no row returns nil and validates"
+            (is (nil? (q/execute-one! tx (q/select [(u "email")] (q/from users) (q/where (q/= (u "id") -1)))
+                                      opts)))))))))
+
 (deftest postgres-generate-and-query
   (when *ds*
     (let [dir (tmp-dir)

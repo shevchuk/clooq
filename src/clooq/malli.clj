@@ -23,7 +23,8 @@
     array            -> [:vector [:maybe <element schema>]]
     json/jsonb, other -> :any (override per column with :overrides)
   Nullable columns are wrapped in [:maybe ...]."
-  (:require [malli.core :as m]
+  (:require [clojure.string :as str]
+            [malli.core :as m]
             [malli.experimental.time :as met]
             [malli.json-schema :as json-schema]
             [malli.registry :as mr]
@@ -232,3 +233,179 @@
   "Malli schema of an UPDATE payload (see `patch-form`); options as `row`."
   ([table] (patch table nil))
   ([table opts] (schema (patch-form table opts) opts)))
+
+;; ---------------------------------------------------------------------------
+;; Query results
+
+(def ^:private join-order
+  "HoneySQL renders join clauses in this fixed order."
+  [:join :inner-join :left-join :right-join :outer-join :full-join :cross-join])
+
+(defn- ref-qualifiers [r]
+  (cond
+    (s/table? r) [(s/qualifier r)]
+    (keyword? r) [(name r)]
+    (and (vector? r) (seq r))
+    (let [[t a] r]
+      (if (or (keyword? a) (symbol? a) (string? a)) [(name a)] (ref-qualifiers t)))
+    :else nil))
+
+(defn- as-refs [v]
+  (cond (nil? v) nil
+        (s/table? v) [v]
+        (sequential? v) v
+        :else [v]))
+
+(defn optional-qualifiers
+  "Qualifiers (tables/aliases) whose columns may be NULL in the result
+  because they're on the optional side of an outer join."
+  [q]
+  (:optional
+   (reduce (fn [{:keys [seen] :as acc} clause]
+             (let [tables (case clause
+                            :cross-join (as-refs (get q clause))
+                            (take-nth 2 (get q clause)))
+                   quals  (set (mapcat ref-qualifiers tables))]
+               (-> (case clause
+                     :left-join  (update acc :optional into quals)
+                     :right-join (update acc :optional into seen)
+                     (:outer-join :full-join) (update acc :optional into (concat seen quals))
+                     acc)
+                   (update :seen into quals))))
+           {:seen (set (mapcat ref-qualifiers (as-refs (:from q)))) :optional #{}}
+           (filter #(contains? q %) join-order))))
+
+(declare expr-info)
+
+(defn- column-info [col optional]
+  (let [nullable? (or (:nullable? col) (contains? optional (s/qualifier col)))]
+    {:form      (column-form col {:nullable? false})
+     :nullable? nullable?
+     :column    col}))
+
+(defn- unwrap [form] (if (and (vector? form) (= :maybe (first form))) (second form) form))
+
+(defn- numeric-result-form
+  "Result type of SUM/AVG over `info` (PostgreSQL rules)."
+  [op info]
+  (let [t (some-> info :column :type)]
+    (case [op t]
+      ([:sum :smallint] [:sum :integer] [:sum :tinyint]) :int
+      ([:sum :bigint] [:sum :decimal]
+       [:avg :smallint] [:avg :integer] [:avg :tinyint] [:avg :bigint] [:avg :decimal]) :clooq/decimal
+      ([:sum :real] [:sum :double] [:avg :real] [:avg :double]) :double
+      :any)))
+
+(defn- subquery-info [q optional]
+  (let [entries (-> (expr-info q optional) :entries)]
+    (if (= 1 (count entries))
+      (let [[_ info] (first entries)] (assoc info :nullable? true :column nil))
+      {:form :any :nullable? true})))
+
+(defn- expr-info
+  "{:form malli-form :nullable? bool :column Column-or-nil} for a select
+  expression; for a query map {:entries [[key info] ...]}."
+  [x optional]
+  (cond
+    (s/column? x) (column-info x optional)
+    (map? x) (if (or (:select x) (:select-distinct x))
+               {:entries
+                (let [opt (into optional (optional-qualifiers x))]
+                  (for [item (or (:select x) (:select-distinct x))
+                        ;; HoneySQL selection items: column, [expr alias] or [expr];
+                        ;; clooq DSL expressions are marked and mean just [expr]
+                        :let [[e alias] (cond
+                                          (:clooq.core/expr (meta item)) [item nil]
+                                          (and (vector? item) (= 1 (count item))) [(first item) nil]
+                                          (and (vector? item) (= 2 (count item))
+                                               (or (keyword? (second item)) (symbol? (second item))))
+                                          item
+                                          :else [item nil])
+                              info (if (and (map? e) (not (s/column? e)) (not (s/table? e)))
+                                     (subquery-info e opt)
+                                     (expr-info e opt))
+                              k    (cond
+                                     (and (:column info) alias) (keyword (:table (:column info)) (name alias))
+                                     (:column info) (keyword (:table (:column info)) (:name (:column info)))
+                                     alias (keyword (name alias))
+                                     (and (keyword? e) (re-find #"\." (name e)))
+                                     (let [[t c] (str/split (name e) #"\." 2)] (keyword t c))
+                                     (keyword? e) e
+                                     :else (keyword "?column?"))]]
+                    [k info]))}
+               {:form :any :nullable? true})
+    (vector? x)
+    (let [[op a & more] x]
+      (case op
+        :count {:form :int :nullable? false}
+        (:sum :avg) {:form (numeric-result-form op (when (s/column? a) (expr-info a optional)))
+                     :nullable? true}
+        (:min :max) (let [i (expr-info a optional)] (assoc i :nullable? true :column nil))
+        :coalesce (let [infos (map #(expr-info % optional) (cons a more))]
+                    {:form (or (some #(when (not= :any (:form %)) (:form %)) infos) :any)
+                     :nullable? (every? :nullable? infos)})
+        :exists {:form :boolean :nullable? false}
+        (:= :<> :!= :< :> :<= :>= :and :or :not :like :ilike :in :not-in :between :is :is-not)
+        {:form :boolean :nullable? true}
+        {:form :any :nullable? true}))
+    (string? x) {:form :string :nullable? false}
+    (boolean? x) {:form :boolean :nullable? false}
+    (int? x) {:form :int :nullable? false}
+    (number? x) {:form :clooq/decimal :nullable? false}
+    (nil? x) {:form :nil :nullable? false}
+    :else {:form :any :nullable? true}))
+
+(defn result-row-form
+  "Malli map form of one row returned by `q` (a clooq/HoneySQL SELECT):
+    * a column keeps its column schema, wrapped in [:maybe] if nullable or
+      on the optional side of LEFT/RIGHT/FULL JOIN;
+    * COUNT -> :int; SUM/AVG/MIN/MAX -> nilable (NULL over no rows);
+      COALESCE is nilable only if every argument is;
+    * keys follow next.jdbc: column expressions are qualified by their real
+      table (also when aliased: m.email AS manager -> :users/manager),
+      other expressions use their alias, unqualified.
+  Options: :keys :qualified (default) | :unqualified (as-unqualified-maps),
+  :closed? (default true), :overrides as for `column`."
+  ([q] (result-row-form q nil))
+  ([q opts]
+   (when-not (and (map? q) (or (:select q) (:select-distinct q)))
+     (throw (ex-info "result schemas need a SELECT query map" {:clooq/error :not-a-select})))
+   (let [unqualified? (= :unqualified (:keys opts))
+         entries      (:entries (expr-info q #{}))
+         ov           (overrides-index (:overrides opts))]
+     (into [:map (if (get opts :closed? true) {:closed true} {})]
+           (map (fn [[k {:keys [form nullable? column]}]]
+                  (let [form (or (when column (get ov (column-key column))) (unwrap form))]
+                    [(if unqualified? (keyword (name k)) k)
+                     (if (and nullable? (not (#{:nil :any} form))) [:maybe form] form)])))
+           ;; like next.jdbc, a later column with the same key wins
+           (let [last-index (into {} (map-indexed (fn [i [k _]] [k i])) entries)]
+             (keep-indexed (fn [i [k :as entry]] (when (= i (last-index k)) entry)) entries))))))
+
+(defn result-row
+  "Malli schema of one row returned by `q`; see `result-row-form`."
+  ([q] (result-row q nil))
+  ([q opts] (schema (result-row-form q opts) opts)))
+
+(defn result
+  "Malli schema of the vector of rows `q` returns."
+  ([q] (result q nil))
+  ([q opts] (schema [:vector (result-row-form q opts)] opts)))
+
+(defn validate-result!
+  "Validate `rows` (execute!) or a single row/nil (execute-one!, `one?`)
+  against the result schema of `q`. Throws ex-info :clooq/error
+  :invalid-result with humanized errors."
+  [q rows {:keys [one?] :as opts}]
+  (let [row-schema (result-row q opts)
+        schema     (if one? (m/schema [:maybe row-schema]) (m/schema [:vector row-schema]))]
+    (when-not (m/validate schema rows)
+      (let [explanation (m/explain schema rows)
+            humanize    (requiring-resolve 'malli.error/humanize)]
+        (throw (ex-info (str "Query result doesn't match its inferred schema: "
+                             (pr-str (humanize explanation))
+                             " (are you reading with the clooq.types builder?)")
+                        {:clooq/error :invalid-result
+                         :errors (humanize explanation)
+                         :schema (m/form schema)}))))
+    rows))

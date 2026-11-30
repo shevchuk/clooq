@@ -48,6 +48,20 @@
             rows))
     rows))
 
+(defn- expr
+  "Mark a DSL expression vector. In a SELECT list HoneySQL reads a 2-element
+  vector as [expr alias], so (q/count) => [:count :*] would render as
+  `count AS *`; marked expressions are wrapped as [expr] when rendered."
+  [v]
+  (vary-meta v assoc ::expr true))
+
+(def ^:private selection-clauses #{:select :select-distinct :returning})
+
+(defn- wrap-selection [items]
+  (if (sequential? items)
+    (mapv #(if (c/and (vector? %) (::expr (meta %))) [%] %) items)
+    items))
+
 (defn ->honey
   "Replace clooq schema objects in `x` with plain HoneySQL data.
   Columns used as map keys (e.g. in :set / :values rows) become bare
@@ -59,7 +73,8 @@
      (s/table? x) (table-ref x)
      (map? x) (into {}
                     (map (fn [[k v]]
-                           (let [v' (->honey v (c/or bare? (contains? bare-column-clauses k)))]
+                           (let [v  (if (contains? selection-clauses k) (wrap-selection v) v)
+                                 v' (->honey v (c/or bare? (contains? bare-column-clauses k)))]
                              [(if (s/column? k) (keyword (:name k)) k)
                               (if (c/= :values k) (fill-defaults v') v')])))
                     x)
@@ -400,7 +415,7 @@
                                      (coerce-literals v t))
                            (coerce-literals v t))]))
             x))
-    (vector? x) (coerce-compare (mapv #(coerce-literals % target) x))
+    (vector? x) (with-meta (coerce-compare (mapv #(coerce-literals % target) x)) (meta x))
     (seq? x) (doall (map #(coerce-literals % target) x))
     :else x))
 
@@ -523,7 +538,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Expressions (validated eagerly)
 
-(defn- checked [form] (check-expr! form) form)
+(defn- checked [form] (check-expr! form) (expr form))
 
 (defn =    [a b] (checked [:= a b]))
 (defn not= [a b] (checked [:<> a b]))
@@ -533,13 +548,13 @@
 (defn >=   [a b] (checked [:>= a b]))
 
 (defn and [& xs] (let [xs (remove nil? xs)]
-                   (case (c/count xs) 0 nil 1 (first xs) (into [:and] xs))))
+                   (case (c/count xs) 0 nil 1 (first xs) (expr (into [:and] xs)))))
 (defn or  [& xs] (let [xs (remove nil? xs)]
-                   (case (c/count xs) 0 nil 1 (first xs) (into [:or] xs))))
-(defn not [x] [:not x])
+                   (case (c/count xs) 0 nil 1 (first xs) (expr (into [:or] xs)))))
+(defn not [x] (expr [:not x]))
 
-(defn is-null  [x] [:is x nil])
-(defn not-null [x] [:is-not x nil])
+(defn is-null  [x] (expr [:is x nil]))
+(defn not-null [x] (expr [:is-not x nil]))
 
 (defn in
   "x IN (values...) or x IN (subquery map)."
@@ -548,25 +563,25 @@
 (defn like   [x pattern] (checked [:like x pattern]))
 (defn ilike  [x pattern] (checked [:ilike x pattern]))
 (defn between [x lo hi] (checked [:between x lo hi]))
-(defn exists [subquery] [:exists subquery])
+(defn exists [subquery] (expr [:exists subquery]))
 
 (defn count
-  ([] [:count :*])
-  ([x] [:count x]))
-(defn count-distinct [x] [:count [:distinct x]])
-(defn sum [x] [:sum x])
-(defn avg [x] [:avg x])
-(defn min [x] [:min x])
-(defn max [x] [:max x])
-(defn coalesce [& xs] (into [:coalesce] xs))
+  ([] (expr [:count :*]))
+  ([x] (expr [:count x])))
+(defn count-distinct [x] (expr [:count [:distinct x]]))
+(defn sum [x] (expr [:sum x]))
+(defn avg [x] (expr [:avg x]))
+(defn min [x] (expr [:min x]))
+(defn max [x] (expr [:max x]))
+(defn coalesce [& xs] (expr (into [:coalesce] xs)))
 
 (defn as
   "Alias an expression in a selection: (q/as (q/count) :n)."
   [x alias] [x (keyword (name alias))])
 
-(defn call "Arbitrary SQL function call." [f & args] (into [(keyword (name f))] args))
-(defn raw "Raw SQL fragment (escape hatch, not validated)." [sql] [:raw sql])
-(defn param "Named parameter, supplied via {:params {...}} format option." [k] [:param k])
+(defn call "Arbitrary SQL function call." [f & args] (expr (into [(keyword (name f))] args)))
+(defn raw "Raw SQL fragment (escape hatch, not validated)." [sql] (expr [:raw sql]))
+(defn param "Named parameter, supplied via {:params {...}} format option." [k] (expr [:param k]))
 
 (defn on-fk
   "Join condition derived from a foreign key between tables `a` and `b`
@@ -595,14 +610,30 @@
 ;; ---------------------------------------------------------------------------
 ;; Execution via next.jdbc
 
+(def ^:private clooq-opts [:format :validate? :keys])
+
+(defn- validate-result [q result opts one?]
+  (if (c/and (:validate? opts) (map? q) (c/or (:select q) (:select-distinct q)))
+    ((requiring-resolve 'clooq.malli/validate-result!)
+     q result (assoc (select-keys opts [:keys]) :one? one?))
+    result))
+
 (defn execute!
-  "Format (with validation) and run `q` via next.jdbc. `opts` are
-  next.jdbc options plus optional :format (HoneySQL format options)."
+  "Format (with validation) and run `q` via next.jdbc. `opts` are next.jdbc
+  options plus:
+    :format     HoneySQL format options
+    :validate?  check the rows against the query's inferred result schema
+                (clooq.malli; read with the clooq.types builder)
+    :keys       :qualified (default) | :unqualified — key style of the
+                builder, for :validate?"
   ([connectable q] (execute! connectable q {}))
   ([connectable q opts]
-   (jdbc/execute! connectable (format q (:format opts)) (dissoc opts :format))))
+   (-> (jdbc/execute! connectable (format q (:format opts)) (apply dissoc opts clooq-opts))
+       (as-> rows (validate-result q rows opts false)))))
 
 (defn execute-one!
+  "Like `execute!`, returning the first row (or nil)."
   ([connectable q] (execute-one! connectable q {}))
   ([connectable q opts]
-   (jdbc/execute-one! connectable (format q (:format opts)) (dissoc opts :format))))
+   (-> (jdbc/execute-one! connectable (format q (:format opts)) (apply dissoc opts clooq-opts))
+       (as-> row (validate-result q row opts true)))))

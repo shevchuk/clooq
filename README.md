@@ -70,7 +70,7 @@ a bonus.
 **What would make it compelling** (see roadmap):
 1. A CI drift check that fails the build when the generated code no longer matches the database or migrations.
 2. Generation from migration files without a live database: apply them to a throwaway cluster, then introspect.
-3. Typed results: generated Malli schemas for rows and query results. See [clooq.malli.md](clooq.malli.md).
+3. ✅ Typed results: Malli schemas for rows and query results. See [clooq.malli.md](clooq.malli.md).
 4. clj-kondo hooks that move type checks from runtime into the editor.
 
 The real test is to port a handful of queries in an existing codebase with a sizeable
@@ -155,25 +155,46 @@ The tests recreate the `public` and `billing` schemas of that database.
 
 ### Type notes
 
-Types clooq doesn't know (PostgreSQL enums, domains) are introspected as `:other`,
-and comparisons on them are not type-checked. pgjdbc reports enums as `VARCHAR`,
-but PostgreSQL rejects `enum_col = ?` when the parameter is sent as a varchar.
-Cast explicitly, e.g. `[:cast "active" :user_status]`, or connect with
-`stringtype=unspecified`.
+- **PostgreSQL enums.** Their labels are introspected from `pg_enum`. String
+  literals are checked against the labels and rendered as `CAST(? AS mood)`,
+  because PostgreSQL rejects varchar parameters for enums.
+- **Arrays.** A vector for an array column is rendered as
+  `CAST(ARRAY[?, ...] AS int4[])`. Its elements are type-checked, and enum
+  elements are checked against the labels.
+- **json/jsonb.** A map or vector is sent as `CAST(? AS jsonb)`. Requiring
+  `clooq.types` lets JDBC serialize it.
+- **varchar(n).** Assigning a longer string fails before it reaches the database.
+- **Unknown types** (domains, extension types such as PostGIS) are `:other` and are not checked.
+
+## Namespaces
+
+| Namespace | What | Extra dependency |
+|---|---|---|
+| `clooq.core` | DSL, validation, rendering, `execute!` | – |
+| `clooq.schema` | Table and column values | – |
+| `clooq.introspect` / `clooq.codegen` | Schema reading and namespace generation | a JDBC driver |
+| `clooq.types` | next.jdbc builder: java.time, json → data, arrays → vectors | a JSON library (jsonista / data.json / cheshire) |
+| `clooq.malli` | Row/insert/patch/result schemas, `:validate?` | `metosin/malli` |
+| `clooq.malli.generator` | Test data PostgreSQL accepts | `org.clojure/test.check` |
+
+See [clooq.malli.md](clooq.malli.md) for use cases and the details.
 
 ## Status / roadmap
 
-MVP. Done:
-- introspection and codegen
+Done:
+- introspection and codegen: types, sizes, precision, enums, arrays, unique keys, FKs
 - SELECT / JOIN / WHERE / GROUP BY / HAVING / ORDER BY / LIMIT
 - INSERT / UPDATE / DELETE / ON CONFLICT
-- subqueries
-- FK joins
-- type, NULL and scope validation
+- subqueries and FK joins
+- type, NULL, scope, enum and length validation
+- PostgreSQL enums, arrays and json, end to end
+- malli schemas for tables and query results, with outer-join nullability
+- PostgreSQL-safe test data generators
+- JDBC type mapping (`clooq.types`)
 
 Next:
-- [ ] First-class PostgreSQL enums: introspect the allowed values, validate them, cast automatically
-- [ ] Typed result shapes: known keys and types for `execute!` results
+- [ ] CI drift check: fail the build when generated code no longer matches the database
+- [ ] FK-aware test data graphs
 - [ ] clj-kondo hooks / exported config for richer static checks
 - [ ] Window functions, CTE helpers, UNION in the DSL (they already work as raw HoneySQL data)
-- [ ] Custom type mappers (enum ↔ keyword, jsonb ↔ map)
+- [ ] reitit/OpenAPI example

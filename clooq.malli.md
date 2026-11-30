@@ -1,6 +1,6 @@
-# clooq.malli: design proposal
+# clooq.malli
 
-> Status: **proposed**, not implemented yet.
+> Status: **implemented**, steps 1–5 (see [Status](#status)). Use cases 1–5 below work today.
 
 clooq already knows every column's type, nullability, defaults and keys.
 [Malli](https://github.com/metosin/malli) is how the rest of a Clojure app
@@ -127,103 +127,127 @@ DB instead of reverse-engineering one.
 | Precise value checks (5) | Medium: nicer errors, mostly convenience | Everyone, a little |
 | Event/export schemas (6) | Niche | Event-driven systems |
 
-## Proposed API
+## API
 
 ```clojure
-(require '[clooq.malli :as cm])
+(require '[clooq.malli :as cm]
+         '[clooq.malli.generator :as cg]   ; needs org.clojure/test.check
+         '[clooq.types :as ct])
 
-(cm/row users/table)
-;; What a SELECT of the table returns. Qualified keys, as next.jdbc returns them.
-;; [:map [:users/id :int] [:users/email [:string {:max 255}]]
-;;       [:users/age [:maybe :int]] [:users/status [:enum "active" "blocked"]] ...]
+;; Table schemas
+(cm/column users/email)   ; [:string {:max 255}]
+(cm/row users/table)      ; what SELECT returns: qualified keys, every column present
+(cm/insert users/table)   ; INSERT payload: unqualified keys, closed map;
+                          ; required = NOT NULL, no default, not identity
+(cm/patch users/table)    ; UPDATE payload: all optional, NOT NULL not nilable
 
-(cm/insert users/table)
-;; INSERT payload. Unqualified keys, closed map.
-;; Required = NOT NULL, no default, not identity. Everything else is optional.
-;; [:map {:closed true}
-;;  [:email [:string {:max 255}]]
-;;  [:age {:optional true} [:maybe :int]]
-;;  [:status {:optional true} [:enum "active" "blocked"]]]
+;; Query result schemas
+(cm/result-row query)     ; [:map ...] for one row
+(cm/result query)         ; [:vector [:map ...]]
 
-(cm/patch users/table)
-;; UPDATE payload: all keys optional, NOT NULL columns are not nilable.
+;; Reading values that match the schemas (java.time, json -> data, arrays -> vectors)
+(q/execute! ds query {:builder-fn ct/as-maps})
+(def db (ct/with-types ds))
 
-(cm/column users/email)
-;; [:string {:max 255}]  the schema of a single column's value
+;; Validate real results against the inferred schema (dev / tests)
+(q/execute! db query {:validate? true})
 
-(cm/result query)
-;; [:vector [:map ...]] inferred from the select list, aliases and joins.
-
-(q/execute! ds query {:validate? true})
-;; Validate results against (cm/result query); meant for dev and tests.
+;; Test data PostgreSQL accepts
+(cg/generate-insert users/table)
+(cg/sample-rows users/table 100)        ; unique keys don't collide
+(cg/insert-generator users/table opts)  ; test.check generator
 ```
 
-Options (on each function or globally):
-- `:keys`: `:qualified` (`:users/email`), `:unqualified` (`:email`) or a
-  custom key function, e.g. kebab-case for APIs.
-- `:closed?`: closed maps on or off.
-- `:registry`: register the schemas under names (`::users/row`) instead of
-  returning inline schemas.
+Options for `row` / `insert` / `patch` / `column`:
+- `:keys`: `:qualified` (`:users/email`), `:unqualified` (`:email`) or `(fn [column] key)`.
+- `:closed?`: closed or open map.
+- `:only` / `:exclude`: pick columns by var or name.
+- `:overrides`: `{column schema}`, e.g. a real schema for a jsonb column.
+- `:registry`: an extra malli registry for override schemas.
+- `:nullable?` (`column` only): force or drop `[:maybe]`.
+
+Schemas are malli Schema instances bound to `cm/registry`: malli defaults, plus the
+`:time/*` schemas from `malli.experimental.time`, plus `:clooq/decimal`.
 
 ### Type mapping
 
-| clooq type | Malli schema | Notes |
+| clooq type | Malli schema | Read as (clooq.types) |
 |---|---|---|
-| `:smallint` `:integer` `:bigint` | `:int` | |
-| `:decimal` | `decimal?` + precision/scale check | values are `BigDecimal` |
-| `:real` `:double` | `:double` | |
-| `:varchar` `:char` | `[:string {:max n}]` | `n` from `COLUMN_SIZE` |
-| `:text` `:clob` | `:string` | |
-| `:boolean` | `:boolean` | |
-| `:uuid` | `:uuid` | |
-| `:date` | `inst?` / `LocalDate` | depends on read conversions (see below) |
-| `:timestamp` `:timestamptz` | `inst?` / `Instant` | depends on read conversions |
-| `:json` `:jsonb` | `:any` (or a user-supplied schema per column) | |
-| `:array` | `[:vector <element>]` | element type from the PG array type |
-| PG enum | `[:enum ...]` | values from `pg_enum` |
-| `:other` | `:any` | |
+| `:smallint` `:integer` `:tinyint` | `[:int {:min .. :max ..}]` (the type's range) | `Integer` / `Short` |
+| `:bigint` | `:int` | `Long` |
+| `:decimal` numeric(p,s) | `[:clooq/decimal {:precision p :scale s}]` | `BigDecimal` |
+| `:real` `:double` | `:double` | `Double` (float4 widened without noise) |
+| `:varchar` `:char` | `[:string {:max n}]` | `String` |
+| `:text` `:clob` | `:string` | `String` |
+| `:boolean` / `:uuid` | `:boolean` / `:uuid` | |
+| `:date` | `:time/local-date` | `LocalDate` |
+| `:time` / `:timetz` | `:time/local-time` / `:time/offset-time` | `LocalTime` / `OffsetTime` |
+| `:timestamp` | `:time/local-date-time` | `LocalDateTime` |
+| `:timestamptz` | `:time/instant` | `Instant` |
+| `:json` `:jsonb` | `:any` (use `:overrides`) | Clojure data, keyword keys |
+| `:bytes` | `bytes?` | `byte[]` |
+| `:array` | `[:vector [:maybe <element>]]` | vector (elements converted) |
+| PG enum (`:enum`) | `[:enum "a" "b"]` | `String` |
+| `:other` | `:any` | driver default |
 
-Nullable columns are wrapped in `[:maybe ...]`.
+Nullable columns are wrapped in `[:maybe ...]`. PostgreSQL array elements are
+always nullable. The PG round-trip test found that.
+
+`:clooq/decimal` checks what PostgreSQL checks. Values with too many integer digits
+are rejected. Extra fractional digits are allowed, because PG rounds them. The
+error message names the limit (`should be a number fitting numeric(10,2): at most 8
+integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
 
 ### Result inference rules
 
 - A column keeps its column schema. It becomes `[:maybe ...]` if the column is
-  nullable **or** its table is on the optional side of an outer join (the right
-  side of LEFT JOIN, the left side of RIGHT JOIN, both sides of FULL JOIN).
-- `count` → `:int`. `sum`, `avg` → numeric, and nilable, because they're NULL on
-  empty input. `min`, `max`, `coalesce` → the type of the argument (coalesce is
-  non-null if any argument is).
-- Aliased expressions (`q/as`) use the alias as an unqualified key.
-- Unknown expressions (`q/raw`, arbitrary `q/call`) → `:any`.
+  nullable **or** its table is on the optional side of an outer join: the joined
+  table for LEFT JOIN, the earlier tables for RIGHT JOIN, both sides for FULL JOIN.
+  Joins are evaluated in HoneySQL's rendering order.
+- `COUNT` → `:int`, never NULL. `SUM` / `AVG` follow PostgreSQL's result types:
+  SUM(int) → bigint `:int`, SUM(bigint/numeric) and AVG(integer types) →
+  `:clooq/decimal`, real/double → `:double`. They are always nilable (NULL over no
+  rows). `MIN` / `MAX` keep the argument's type and are nilable. `COALESCE` is
+  nilable only if all its arguments are.
+- `EXISTS` → `:boolean`. Comparisons → `[:maybe :boolean]`. A scalar subquery →
+  its single column, nilable. Unknown expressions → `:any`.
+- **Keys follow next.jdbc.** A column expression is qualified by its *real* table,
+  even when it is aliased: `m.email AS manager` → `:users/manager`. Other
+  expressions use their alias, unqualified. When two columns map to the same key,
+  the later one wins, as in next.jdbc (e.g. a self join without aliases).
+- `{:keys :unqualified}` matches the `as-unqualified-maps` builders.
 
-## Prerequisites and catches
+## How the catches were handled
 
-1. **Introspection must capture more:** column size, precision and scale
-   (`COLUMN_SIZE`, `DECIMAL_DIGITS` from JDBC), PG enum values (`pg_enum`, a
-   PostgreSQL-specific query) and PG array element types.
-2. **Result schemas are only honest if clooq owns the JDBC conversions.** By
-   default next.jdbc returns `java.sql.Timestamp` for timestamptz, `PGobject` for
-   jsonb, `java.sql.Array` for arrays, and strings for enums. Before `cm/result`
-   promises `Instant` or a map, clooq needs read/write mappers: timestamptz ↔
-   `Instant`, jsonb ↔ map, enum ↔ keyword or string, arrays ↔ vectors. Without
-   them, result schemas describe what you'd like to get, not what you get.
-   Use cases 1 and 2 don't depend on this. Cases 3 and 4 do.
-3. **Coercion direction matters.** API input (JSON strings) needs decoding
-   transformers, e.g. string → uuid or `Instant`. DB results need validation,
-   not coercion. Keep both, but separate.
-4. **Static checking is out of scope.** `malli.clj-kondo` only covers function
-   signatures declared with `m/=>`, not data flowing through queries.
+1. **Introspection** now records `:size`, `:precision`/`:scale`, PG enum labels
+   (from `pg_enum`, including enums in other schemas), array element types and
+   unique keys. Drivers report "unbounded" as `Integer/MAX_VALUE` or `0`, and
+   introspection turns both into nil.
+2. **JDBC conversions** live in `clooq.types`. It's a next.jdbc column reader, so
+   nothing global changes. The writing side is handled in `clooq.core` when
+   rendering, because there the column type is known:
+   - an enum string becomes `CAST(? AS mood)`;
+   - a vector becomes `CAST(ARRAY[?, ?] AS int4[])`;
+   - a json map or vector becomes `CAST(? AS jsonb)`.
+   Without these casts PostgreSQL rejects varchar parameters for enums.
+3. **Generators** are built from the columns, not from the public schemas. Plain
+   malli generation produces values PostgreSQL rejects or alters: years like -21364,
+   nanosecond timestamps, non-JSON data in jsonb, float4 precision loss, padded
+   `char(n)`, duplicate values in UNIQUE columns.
+4. **Static checking** stays out of scope.
 
-## Implementation plan
+## Status
 
-1. Introspection: add `:size`, `:precision`, `:scale`, PG enum values and array
-   element types to the schema data and to generated code.
-2. `clooq.malli`: `column`, `row`, `insert`, `patch`, key options. Tests include
-   round-trip property tests: generate a row, insert it, select it back, compare.
-3. Generators: make sure every generated value is accepted by real PostgreSQL
-   (lengths, enums, numeric precision).
-4. JDBC type mappers (read/write) as an opt-in `clooq.types` namespace.
-5. `cm/result` with outer-join nullability, plus `:validate?` in `execute!`.
-6. Later: FK-aware graph generation, registry support, reitit/OpenAPI example.
-
-Use cases 1 and 2 are covered by steps 1–3. Steps 4–5 unlock 3 and 4.
+1. ✅ Introspection: size, precision/scale, PG enums, array element types, unique keys.
+2. ✅ `clooq.malli`: `column`, `row`, `insert`, `patch`, with key/selection/override options.
+3. ✅ `clooq.malli.generator`. A test.check property inserts generated rows of
+   every type into real PostgreSQL and requires them to read back unchanged.
+   A mutation check confirmed that the property fails when it should.
+4. ✅ `clooq.types`: read mapping, plus type-aware literal rendering for writes.
+5. ✅ `cm/result` / `cm/result-row` with outer-join nullability, and `:validate?`
+   in `execute!` / `execute-one!`. Checked against real PostgreSQL results.
+6. Later:
+   - FK-aware graph generation (a user, its orders and their items);
+   - named registry schemas (`::users/row`);
+   - a reitit/OpenAPI example;
+   - kebab-case keys with a matching row builder.
