@@ -31,6 +31,20 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 ;;    [:map [:users/email :string] [:spent [:maybe :clooq/decimal]]]
 ```
 
+## How it works
+
+![How clooq works](docs/architecture.svg)
+
+1. **Build time.** The live database is introspected into a snapshot
+   (`schema.edn`), and table namespaces are generated from it. The drift check
+   compares the database, the snapshot and the code in CI.
+2. **Run time.** Your queries use the generated tables and columns. Each query is
+   validated, coerced, rendered by HoneySQL and prepared once, then executed.
+3. **The boundary.** The same column schemas check what you write, encode it for
+   JDBC and decode what comes back, keyed and shaped as the query says.
+
+Diagram source: [`docs/architecture.puml`](docs/architecture.puml).
+
 ## Why not just HoneySQL?
 
 HoneySQL is excellent at turning Clojure data into SQL, and clooq uses it for
@@ -95,6 +109,8 @@ same people who write the queries, with tests that run every query against a rea
 database. There, schema drift is cheap to notice anyway.
 
 ## How the check works
+
+(The *Build time* part of the [diagram](#how-it-works).)
 
 clooq checks a **real database**, not your migration scripts. It connects with
 JDBC, reads the structure the database reports (plus enum labels on PostgreSQL),
@@ -521,6 +537,7 @@ pg-up                  # local throwaway PostgreSQL cluster in ./.pg on port 543
 clojure -M:test        # unit tests, H2 end-to-end tests, PostgreSQL tests
 clojure -M:test:perf   # performance tests
 clj-kondo --lint src test perf
+plantuml -tsvg docs/architecture.puml   # re-render the diagram
 pg-down
 ```
 

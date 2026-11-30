@@ -1,0 +1,84 @@
+@startuml architecture
+' How clooq works.
+' Render (in `nix develop`): plantuml -tsvg -tpng docs/architecture.puml
+title How clooq works
+
+skinparam defaultFontName Helvetica
+skinparam shadowing false
+skinparam roundCorner 8
+skinparam ArrowColor #555555
+skinparam packageBorderColor #999999
+skinparam packageStyle rectangle
+skinparam nodesep 40
+skinparam ranksep 50
+skinparam rectangle {
+  BorderColor #777777
+}
+
+database "**PostgreSQL**\nlive database" as DB #FFF3E0
+
+package "1. Build time  (clooq.introspect, clooq.codegen)" as BUILD #FAFAFA {
+  rectangle "**Introspect**\nJDBC metadata + pg_enum:\ntypes, sizes, nullability,\nPK / unique / FK, enums" as INTRO #E3F2FD
+  file "**Snapshot**\nresources/clooq/schema.edn\n//source of truth, in git//" as SNAP #E8F5E9
+  rectangle "**Generate**\none namespace\nper table" as GEN #E3F2FD
+  file "**Generated vars**\nmyapp.db.users:\nusers/table, users/email ...\n//in git//" as VARS #E8F5E9
+}
+
+rectangle "**Drift check**  (CI)\ncodegen/check!\nDB = snapshot = code?\nexit 1 on any difference" as CHECK #FFEBEE
+
+rectangle "**Your code**\nq/select, q/where, q/with ...\nor HoneySQL maps with\nclooq tables and columns" as CODE #FFFDE7
+rectangle "**Editor / compiler / clj-kondo**\na dropped column is\nan unresolved var" as KONDO #FFEBEE
+
+package "2. Run time  (clooq.core)" as RUN #FAFAFA {
+  rectangle "**validate**\nproblems as data" as VALIDATE #E3F2FD
+  rectangle "**coerce**\nencode literals,\nadd casts" as COERCE #E3F2FD
+  rectangle "**render**\nHoneySQL" as RENDER #E3F2FD
+  rectangle "**prepare**\nonce, cached;\ntyped params" as PREPARE #E3F2FD
+  rectangle "**execute!**\nbind, run, decode,\nq/with, validate?" as EXEC #E3F2FD
+}
+
+package "3. The boundary  (clooq.malli, clooq.jdbc)" as BOUNDARY #FAFAFA {
+  rectangle "**Column schemas**\n:int, :clooq/decimal,\n:time/instant, [:enum ...]" as SCHEMAS #F3E5F5
+  rectangle "**db-transformer**\nencode on the way in,\ndecode on the way out" as TRANSFORM #F3E5F5
+  rectangle "**Row reader**\nlossless, one reader\nper column" as READER #F3E5F5
+  rectangle "**Result inference**\nkeys and types per query,\nouter-join NULLs" as INFER #F3E5F5
+}
+
+rectangle "**Rows**\n{:users/email 'ann@x.io'\n :users/orders [...]}" as ROWS #FFFDE7
+rectangle "**For your API and tests**\ncm/insert, cm/patch, cm/result,\ncm/registry-for, generators" as API #FFFDE7
+
+' build time: one row
+DB -down-> INTRO : introspect
+INTRO -right-> SNAP
+SNAP -right-> GEN
+GEN -right-> VARS
+
+' drift check
+DB .right.> CHECK
+SNAP .down.> CHECK
+VARS .down.> CHECK
+
+' your code
+VARS -down-> CODE : used as values
+CODE .right.> KONDO : static check
+
+' run time: one row
+CODE -down-> VALIDATE
+VALIDATE -right-> COERCE
+COERCE -right-> RENDER
+RENDER -right-> PREPARE
+PREPARE -right-> EXEC
+
+' the boundary
+VALIDATE .down.> SCHEMAS : check\nassignments
+COERCE .down.> TRANSFORM : encode
+EXEC .down.> READER : read
+READER .left.> TRANSFORM : decode
+EXEC .down.> INFER : keys,\nshapes
+
+' outputs
+EXEC -[#E65100]-> DB : SQL via next.jdbc
+INFER -down-> ROWS
+SCHEMAS -down-> API
+
+@enduml

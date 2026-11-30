@@ -36,7 +36,8 @@
       in
       {
         devShells.default = pkgs.mkShell {
-          packages = [ jdk clojure pkgs.clj-kondo postgresql pg-up pg-down ];
+          packages = [ jdk clojure pkgs.clj-kondo postgresql pg-up pg-down
+                       pkgs.plantuml pkgs.graphviz ];
 
           shellHook = ''
             export JAVA_HOME=${jdk}
