@@ -5,3 +5,4 @@
 target/
 .pg/
 .direnv/
+*.~undo-tree~

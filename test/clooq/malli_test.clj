@@ -3,11 +3,13 @@
             [malli.core :as m]
             [malli.error :as me]
             [malli.json-schema :as json-schema]
+            [malli.registry :as mr]
             [malli.transform :as mt]
             [malli.experimental.time.transform :as mett]
+            [clooq.keys :as keys]
             [clooq.malli :as cm]
             [clooq.schema :as s]
-            [clooq.fixtures :refer [users tickets u-email u-age u-id t-mood t-state]]))
+            [clooq.fixtures :refer [users tickets u-email u-age u-id u-created-at t-mood t-state]]))
 
 (def every-type
   (s/table
@@ -64,7 +66,7 @@
     "tmz"      :time/offset-time
     "ts"       :time/local-date-time
     "tsz"      :time/instant
-    "js"       :any
+    "js"       [:any {:clooq/json true}]
     "bin"      'bytes?
     "en"       [:enum "a" "b"]
     "arr"      [:vector [:maybe [:int {:min Integer/MIN_VALUE :max Integer/MAX_VALUE}]]]
@@ -157,8 +159,8 @@
                            :orders/total 1M})))))
 
 (deftest insert-schemas
-  (let [ins (cm/insert users)]
-    (is (= [:map {:closed true}
+  (let [ins (cm/insert users {:keys :unqualified})]
+    (is (= [:map
             [:id {:optional true} :int]
             [:email :string]
             [:age {:optional true} [:maybe [:int {:min Integer/MIN_VALUE :max Integer/MAX_VALUE}]]]
@@ -171,31 +173,44 @@
     (is (not (m/validate ins {})) "email is required")
     (is (not (m/validate ins {:email "a@b.c" :status nil}))
         "NOT NULL with default: may be omitted, but not set to nil")
-    (is (not (m/validate ins {:email "a@b.c" :nickname "x"})) "closed")
-    (is (= {:email ["missing required key"]} (me/humanize (m/explain ins {}))))
-    (is (= {:nickname ["disallowed key"]} (me/humanize (m/explain ins {:email "x" :nickname "y"}))))))
+    (is (= {:email ["missing required key"]} (me/humanize (m/explain ins {})))))
+  (testing "keys are table-qualified by default, like rows"
+    (is (m/validate (cm/insert users) {:users/email "a@b.c"})))
+  (testing "maps are open: unknown keys pass validation and are stripped at the boundary"
+    (let [ins (cm/insert users {:keys :unqualified})]
+      (is (m/validate ins {:email "a@b.c" :nickname "x"}))
+      (is (= {:email "a@b.c"} (m/decode ins {:email "a@b.c" :nickname "x"} (mt/strip-extra-keys-transformer))))))
+  (testing "closed maps on request"
+    (let [ins (cm/insert users {:keys :unqualified :closed? true})]
+      (is (not (m/validate ins {:email "a@b.c" :nickname "x"})))
+      (is (= {:nickname ["disallowed key"]} (me/humanize (m/explain ins {:email "x" :nickname "y"})))))))
 
 (deftest patch-schemas
-  (let [p (cm/patch users)]
+  (let [p (cm/patch users {:keys :unqualified})]
     (is (m/validate p {}))
     (is (m/validate p {:age nil}))
     (is (m/validate p {:email "x"}))
     (is (not (m/validate p {:email nil})) "NOT NULL column can't be nulled")
-    (is (not (m/validate p {:email "x" :extra 1})))
+    (is (m/validate p {:email "x" :extra 1}) "open")
     (is (every? (fn [[_ props _]] (:optional props)) (m/children p)))))
 
 (deftest key-and-selection-options
   (is (= [:users/id :users/email] (map first (m/children (cm/row users {:only [u-id u-email]})))))
   (is (= [:id :email] (map first (m/children (cm/row users {:keys :unqualified :only ["id" "email"]})))))
-  (is (= [:email] (map first (m/children (cm/insert users {:only [:email]})))))
-  (is (= [:users/email :users/age]
-         (map first (m/children (cm/insert users {:keys :qualified :only [u-email u-age]})))))
-  (is (= ["email" "age"]
-         (map first (m/children (cm/patch users {:keys (comp str :name) :only [u-email u-age]})))))
-  (is (not-any? #{:id :created_at}
+  (is (= [:email] (map first (m/children (cm/insert users {:keys :unqualified :only [:email]})))))
+  (is (= [:users/email :users/created-at]
+         (map first (m/children (cm/row users {:keys :kebab :only [u-email u-created-at]})))))
+  (is (= [:email :created-at]
+         (map first (m/children (cm/row users {:keys :unqualified-kebab :only [u-email u-created-at]})))))
+  (is (= [:myapp.users/email :myapp.users/created-at]
+         (map first (m/children (cm/row users {:keys (keys/prefixed "myapp" keys/kebab)
+                                               :only [u-email u-created-at]})))))
+  (is (= ["users.email" "users.age"]
+         (map first (m/children (cm/patch users {:keys (fn [t l] (str t "." l)) :only [u-email u-age]})))))
+  (is (not-any? #{:users/id :users/created_at}
                 (map first (m/children (cm/insert users {:exclude [u-id "created_at"]})))))
   (is (= {:closed true} (m/properties (cm/row users {:closed? true}))))
-  (is (nil? (m/properties (cm/insert users {:closed? false}))))
+  (is (empty? (m/properties (cm/insert users))) "open by default")
   (is (thrown? clojure.lang.ExceptionInfo (cm/row users {:only [:nope]})) "unknown column")
   (is (thrown? clojure.lang.ExceptionInfo (cm/row users {:keys :camel}))))
 
@@ -204,11 +219,32 @@
         tbl (s/table {:name "p" :columns [{:name "id" :type :bigint}
                                           {:name "profile" :type :jsonb :nullable? true}]})
         col (s/col tbl "profile")]
-    (is (= [:maybe [:map [:theme :string]]] (m/form (cm/column col {:overrides {col profile}}))))
-    (is (= [:maybe [:map [:theme :string]]]
+    (is (= [:maybe [:map {:clooq/json true} [:theme :string]]]
+           (m/form (cm/column col {:overrides {col profile}})))
+        "a json column's override keeps the json marker")
+    (is (= [:maybe [:map {:clooq/json true} [:theme :string]]]
            (m/form (cm/column col {:overrides {[nil "p" "profile"] profile}}))))
-    (is (m/validate (cm/insert tbl {:overrides {col profile}}) {:id 1 :profile {:theme "dark"}}))
-    (is (not (m/validate (cm/insert tbl {:overrides {col profile}}) {:id 1 :profile {:theme 1}})))))
+    (is (m/validate (cm/insert tbl {:overrides {col profile}}) {:p/id 1 :p/profile {:theme "dark"}}))
+    (is (not (m/validate (cm/insert tbl {:overrides {col profile}}) {:p/id 1 :p/profile {:theme 1}})))))
+
+(deftest named-registry
+  (let [reg (cm/registry-for [users tickets] {:prefix "app.db"})]
+    (is (= #{:app.db.users/row :app.db.users/insert :app.db.users/patch :app.db.users/email
+             :app.db.users/created-at :app.db.tickets/row :app.db.tickets/mood}
+           (into #{} (filter #{:app.db.users/row :app.db.users/insert :app.db.users/patch
+                               :app.db.users/email :app.db.users/created-at
+                               :app.db.tickets/row :app.db.tickets/mood})
+                 (keys reg))))
+    (is (every? vector? (vals (select-keys reg [:app.db.users/row :app.db.users/insert]))) "forms, as data")
+    (let [r (mr/composite-registry cm/registry reg)]
+      (is (m/validate [:vector :app.db.users/row]
+                      [{:users/id 1 :users/email "a" :users/age nil :users/status "x"
+                        :users/manager_id nil :users/created_at (java.time.Instant/now)}]
+                      {:registry r}))
+      (is (not (m/validate :app.db.tickets/mood "angry" {:registry r})))))
+  (testing "schema-qualified tables get their schema in the namespace; tables can be a map"
+    (let [inv (s/table {:name "invoice_lines" :schema "billing" :columns [{:name "id" :type :bigint}]})]
+      (is (contains? (cm/registry-for {"billing.invoice_lines" inv} {}) :db.billing.invoice-lines/row)))))
 
 (deftest enums-from-introspection
   (is (= [:enum "happy" "sad"] (m/form (cm/column t-mood))))
@@ -221,25 +257,25 @@
                                            {:name "at" :type :timestamptz}
                                            {:name "on" :type :date}
                                            {:name "n" :type :integer}]})
-        decode #(m/decode (cm/insert tbl) % (mt/transformer mett/time-transformer mt/json-transformer))
+        decode #(m/decode (cm/insert tbl {:keys :unqualified}) % (mt/transformer mett/time-transformer mt/json-transformer))
         out (decode {:id "6f1d2b3a-4c5d-4e6f-8a9b-0c1d2e3f4a5b" :at "2026-01-02T03:04:05Z" :on "2026-01-02" :n 5})]
     (is (uuid? (:id out)))
     (is (= (java.time.Instant/parse "2026-01-02T03:04:05Z") (:at out)))
     (is (= (java.time.LocalDate/of 2026 1 2) (:on out)))
-    (is (m/validate (cm/insert tbl) out))))
+    (is (m/validate (cm/insert tbl {:keys :unqualified}) out))))
 
 (deftest json-schema-output
   (is (= {:type "number" :maximum 9.99 :minimum -9.99 :multipleOf 0.01}
          (json-schema/transform (cm/column (s/col (s/table {:name "t" :columns [{:name "x" :type :decimal :precision 3 :scale 2}]}) "x")))))
-  (let [js (json-schema/transform (cm/insert users))]
+  (let [js (json-schema/transform (cm/insert users {:keys :unqualified}))]
     (is (= "object" (:type js)))
     (is (= [:email] (:required js)))
     (is (= {:type "string" :maxLength 8}
-           (get-in (json-schema/transform (cm/insert tickets)) [:properties :code])))))
+           (get-in (json-schema/transform (cm/insert tickets {:keys :unqualified})) [:properties :code])))))
 
 (deftest custom-registry
   (let [reg {::email [:re #".+@.+"]}
         tbl (s/table {:name "t" :columns [{:name "e" :type :text}]})
-        sch (cm/insert tbl {:registry reg :overrides {(s/col tbl "e") ::email}})]
+        sch (cm/insert tbl {:keys :unqualified :registry reg :overrides {(s/col tbl "e") ::email}})]
     (is (m/validate sch {:e "a@b"}))
     (is (not (m/validate sch {:e "nope"})))))

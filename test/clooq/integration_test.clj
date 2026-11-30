@@ -7,7 +7,8 @@
             [next.jdbc :as jdbc]
             [clooq.codegen :as codegen]
             [clooq.core :as q]
-            [clooq.introspect :as introspect]))
+            [clooq.introspect :as introspect]
+            [clooq.schema :as s]))
 
 (def ^:dynamic *ds* nil)
 
@@ -181,6 +182,39 @@
                    (catch clojure.lang.ExceptionInfo e e))]
         (is (= :schema-drift (:clooq/error (ex-data e))))
         (is (str/includes? (ex-message e) "column added: users.nick"))))))
+
+(deftest snapshot-is-the-source-of-truth
+  (let [dir  (tmp-dir)
+        snap (str (io/file dir "resources/clooq/schema.edn"))
+        opts {:ns-prefix 'snap.db :out-dir (str (io/file dir "src")) :snapshot snap}
+        out  (with-out-str (codegen/generate! (assoc opts :datasource *ds*)))
+        file (io/file dir "src/snap/db/users.clj")]
+    (testing "generate! writes the snapshot first, then the code from it"
+      (is (.isFile (io/file snap)))
+      (is (.isFile file))
+      (is (str/includes? out "wrote schema snapshot")))
+    (testing "code can be regenerated from the snapshot alone, identically"
+      (let [before (slurp file)]
+        (io/delete-file file)
+        (with-out-str (codegen/generate-from-snapshot! opts))
+        (is (= before (slurp file)))))
+    (testing "the snapshot can be used at runtime without generated code"
+      (let [tables (s/load-snapshot snap)
+            users  (tables "users")]
+        (is (= #{"users" "orders" "order_items"} (set (keys tables))))
+        (is (= ["SELECT users.email FROM users WHERE users.id = ?" 1]
+               (q/format (q/select [(s/col users :email)] (q/from users)
+                                   (q/where (q/= (s/col users :id) 1))))))))
+    (testing "the drift check compares DB, snapshot and code"
+      (is (:ok? (codegen/check (assoc opts :datasource *ds*))))
+      (jdbc/execute! *ds* ["ALTER TABLE users ADD COLUMN nick TEXT"])
+      (let [r (codegen/check (assoc opts :datasource *ds*))]
+        (is (= :changed (:snapshot r)))
+        (is (= ["users"] (map :table (:changed r)))))
+      (is (= :missing (:snapshot (codegen/check (assoc opts :datasource *ds*
+                                                       :snapshot (str (io/file dir "nope.edn")))))))
+      (is (nil? (:snapshot (codegen/check (assoc opts :datasource *ds* :snapshot false))))
+          ":snapshot false skips it"))))
 
 (deftest codegen-naming
   (is (= "created-at" (codegen/kebab "created_at")))

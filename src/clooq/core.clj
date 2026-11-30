@@ -1,29 +1,48 @@
 (ns clooq.core
   "Schema-aware SQL on top of HoneySQL.
 
-  A clooq query is just a HoneySQL map in which generated schema objects
-  (tables and columns from `clooq.schema`) may appear wherever HoneySQL
-  accepts a table or column. Queries can be written either with the
-  helpers in this namespace or as plain data — both are validated the
-  same way by `validate!` / `format`:
+  A clooq query is a HoneySQL map in which schema values (tables and columns
+  from `clooq.schema`) may appear wherever HoneySQL accepts a table or a
+  column. Build it with the helpers here or write the map by hand; either
+  way it goes through the same separate steps:
 
-    * column/value type compatibility in comparisons, IN, BETWEEN, LIKE;
-    * `= nil` comparisons (use `is-null`);
-    * columns used without their table in FROM/JOIN (scope);
-    * INSERT/UPDATE assignments: types, NULL into NOT NULL columns,
-      unknown columns, missing required columns.
+    validate  query -> [problem ...]          what's wrong, as data
+    coerce    query -> query                  literals encoded for their columns
+    render    query -> [sql & params]         HoneySQL
+    prepare   query -> Prepared               all of the above, once
+    execute!  Prepared/query -> rows          bind, run, decode (and validate)
 
-  Operator helpers validate eagerly, so mistakes fail at the call site."
+  Validation covers column/value types in comparisons, `= NULL`, columns
+  outside FROM/JOIN, and INSERT/UPDATE assignments (checked against the
+  column's malli schema: type, NULL, length, enum labels, unknown and
+  missing columns). Operator helpers check eagerly, so mistakes fail at the
+  call site."
   (:refer-clojure :exclude [= not= < > <= >= and or not count min max
                             update set format group-by])
   (:require [clojure.core :as c]
-            [clojure.string]
+            [clojure.string :as str]
             [honey.sql :as hsql]
+            [malli.error :as me]
             [next.jdbc :as jdbc]
-            [clooq.schema :as s]))
+            [clooq.jdbc :as cj]
+            [clooq.keys :as keys]
+            [clooq.malli :as cm]
+            [clooq.schema :as s])
+  (:import (java.util.concurrent ConcurrentHashMap)))
 
 ;; ---------------------------------------------------------------------------
-;; Rendering schema objects to HoneySQL
+;; Problems are data
+
+(defn- problem [kind message & {:as data}]
+  (merge {:clooq/error kind :message message} data))
+
+(defn- throw-problems [problems]
+  (when-let [[p & more] (seq problems)]
+    (throw (ex-info (str (:message p) (when more (str " (and " (c/count more) " more problem(s))")))
+                    (assoc (dissoc p :message) :problems (vec problems))))))
+
+;; ---------------------------------------------------------------------------
+;; Rendering schema values to HoneySQL
 
 (def ^:private bare-column-clauses
   "Clauses that name target columns, which SQL requires unqualified. Only the
@@ -31,6 +50,8 @@
   value or WHERE) keep their qualifiers, because there PostgreSQL sees both
   the target row and EXCLUDED and rejects a bare column as ambiguous."
   #{:on-conflict :columns :do-update-set :on-duplicate-key-update})
+
+(def ^:private selection-clauses #{:select :select-distinct :returning})
 
 (defn- column-kw [col]
   (keyword (str (s/qualifier col) "." (:name col))))
@@ -51,19 +72,15 @@
             rows))
     rows))
 
-(defn- expr
-  "Mark a DSL expression vector. In a SELECT list HoneySQL reads a 2-element
-  vector as [expr alias], so (q/count) => [:count :*] would render as
-  `count AS *`; marked expressions are wrapped as [expr] when rendered."
-  [v]
-  (vary-meta v assoc ::expr true))
+(defn- as-form?
+  "A `q/as` value: [:clooq/as expr alias]."
+  [x]
+  (c/and (vector? x) (c/= :clooq/as (first x))))
 
-(def ^:private selection-clauses #{:select :select-distinct :returning})
-
-(defn- wrap-selection [items]
-  (if (sequential? items)
-    (mapv #(if (c/and (vector? %) (::expr (meta %))) [%] %) items)
-    items))
+(defn- unalias
+  "[:clooq/as expr alias] -> [expr alias] (HoneySQL's alias pair)."
+  [x]
+  (if (as-form? x) [(nth x 1) (nth x 2)] x))
 
 (declare ->honey)
 
@@ -83,17 +100,19 @@
     :else (->honey v)))
 
 (defn ->honey
-  "Replace clooq schema objects in `x` with plain HoneySQL data.
-  Columns used as map keys (e.g. in :set / :values rows) and the target
-  columns of ON CONFLICT / DO UPDATE SET become bare column names;
-  elsewhere they are qualified with their table or alias."
+  "Replace clooq schema values in `x` with plain HoneySQL data. Columns used
+  as map keys (:set, :values rows) and the target columns of ON CONFLICT /
+  DO UPDATE SET become bare names; elsewhere they are qualified with their
+  table or alias."
   [x]
   (cond
     (s/column? x) (column-kw x)
     (s/table? x) (table-ref x)
     (map? x) (into {}
                    (map (fn [[k v]]
-                          (let [v  (if (contains? selection-clauses k) (wrap-selection v) v)
+                          (let [v  (if (c/and (contains? selection-clauses k) (sequential? v))
+                                     (mapv unalias v)
+                                     v)
                                 v' (if (contains? bare-column-clauses k) (bare-names v) (->honey v))]
                             [(if (s/column? k) (keyword (:name k)) k)
                              (if (c/= :values k) (fill-defaults v') v')])))
@@ -102,18 +121,18 @@
     (seq? x) (doall (map ->honey x))
     :else x))
 
-;; ---------------------------------------------------------------------------
-;; Type checking
-
 (defn- show [x]
   (cond
     (s/column? x) (str (s/qualifier x) "." (:name x))
     (s/table? x) (s/qualifier x)
     :else (pr-str (->honey x))))
 
+;; ---------------------------------------------------------------------------
+;; Types of expressions
+
 (defn expr-group
-  "Infer the logical type group of an expression, :null for literal nil,
-  nil when unknown."
+  "Logical type group of an expression, :null for literal nil, nil when
+  unknown."
   [x]
   (cond
     (s/column? x) (s/type-group (:type x))
@@ -127,129 +146,143 @@
     (c/or (keyword? x) (symbol? x) (map? x) (s/table? x)) nil
     :else (s/value-group x)))
 
-(defn- describe-operand [x g]
-  (str (show x) " is "
-       (if (s/column? x)
-         (str (name (:type x)) (when g (str " (" (name g) ")")))
-         (if g (name g) "of unknown type"))))
-
-(defn- check-enum-value!
-  "If `col` is an enum column and `v` a string literal, `v` must be one of
-  its labels."
-  [col v]
-  (when (c/and (s/column? col) (c/= :enum (:type col)) (string? v)
-               (seq (:enum-values col))
-               (c/not (some #{v} (:enum-values col))))
-    (throw (ex-info (str "Invalid value " (pr-str v) " for enum column " (show col)
-                         "; allowed: " (clojure.string/join ", " (:enum-values col)))
-                    {:clooq/error :invalid-enum-value
-                     :column (show col) :value v :allowed (:enum-values col)}))))
-
-(defn- check-pair! [form a b]
-  (let [ga (expr-group a)
-        gb (expr-group b)]
-    (when (c/and (c/not= ga :null) (c/not= gb :null) (c/not (s/compatible? ga gb)))
-      (throw (ex-info (str "Type mismatch in " (show form) ": "
-                           (describe-operand a ga) ", but " (describe-operand b gb))
-                      {:clooq/error :type-mismatch
-                       :form (->honey form)
-                       :left-type ga :right-type gb})))
-    (check-enum-value! a b)
-    (check-enum-value! b a)))
-
-(def ^:private comparison-ops #{:= :<> :!= :< :> :<= :>=})
-
-(defn check-expr!
-  "Validate a single HoneySQL expression vector (not recursive)."
-  [form]
-  (when (c/and (vector? form) (keyword? (first form)))
-    (let [[op a b] form]
-      (cond
-        (contains? comparison-ops op)
-        (do (when (c/and (contains? #{:= :<> :!=} op) (c/or (nil? a) (nil? b)))
-              (throw (ex-info (str "Comparison with NULL in " (show form)
-                                   " is never true in SQL; use (q/is-null x) or (q/not-null x)")
-                              {:clooq/error :null-comparison :form (->honey form)})))
-            (check-pair! form a b))
-
-        (contains? #{:in :not-in} op)
-        (when (c/and (sequential? b) (c/not (keyword? (first b))))
-          (doseq [v b]
-            (when (nil? v)
-              (throw (ex-info (str "NULL inside IN list in " (show form)
-                                   " never matches; use (q/is-null x)")
-                              {:clooq/error :null-comparison :form (->honey form)})))
-            (check-pair! form a v)))
-
-        (contains? #{:like :ilike :not-like :not-ilike} op)
-        (if (c/and (s/column? a) (c/= :enum (:type a)))
-          (throw (ex-info (str "LIKE is not defined for enum column " (show a)
-                               "; compare with = / q/in, or cast it to text")
-                          {:clooq/error :type-mismatch :form (->honey form)}))
-          (check-pair! form a ""))
-
-        (c/= :between op)
-        (doseq [v (rest (rest form))] (check-pair! form a v))))))
-
 (defn literal-seq?
   "A vector of values (not a HoneySQL expression like [:now] / [:raw ...])."
   [v]
   (c/and (vector? v)
          (c/or (empty? v) (c/not (c/or (keyword? (first v)) (symbol? (first v)))))))
 
-(defn- literal-value?
-  "Is `v` a literal (array/json data) for `col` rather than an expression?"
+(defn- param-form? [x] (c/and (vector? x) (c/= :param (first x))))
+
+(defn- literal-for?
+  "Is `v` a literal value for column `col` (as opposed to an expression,
+  a column, a subquery or a parameter)?"
   [col v]
   (case (:type col)
     :array (literal-seq? v)
-    (:json :jsonb) (c/or (map? v) (literal-seq? v))
-    false))
+    (:json :jsonb) (c/or (map? v) (literal-seq? v)
+                         (c/not (c/or (vector? v) (keyword? v) (symbol? v) (s/column? v))))
+    (c/not (c/or (vector? v) (map? v) (keyword? v) (symbol? v) (s/column? v)))))
 
-(defn array-cast-type
-  "SQL array type of an array column for CAST: _int4 -> int4[],
-  \"billing\".\"_state\" -> \"billing\".\"state\"[], H2 INTEGER ARRAY as is."
-  [col]
-  (let [t (str (:db-type col))]
-    (cond
-      (clojure.string/starts-with? t "_") (str (subs t 1) "[]")
-      (clojure.string/includes? t ".\"_") (str (clojure.string/replace t ".\"_" ".\"") "[]")
-      :else t)))
+;; ---------------------------------------------------------------------------
+;; Expression checks (comparisons: type-compatible)
 
-(defn- check-array-elements! [col v]
-  (let [eg (s/type-group (:element-type col))]
-    (doseq [e v :when (some? e)]
-      (let [g (expr-group e)]
-        (when-not (s/compatible? eg g)
-          (throw (ex-info (str "Type mismatch in array for " (show col) ": elements are "
-                               (some-> (:element-type col) name) ", but " (pr-str e) " is "
-                               (if g (name g) "of unknown type"))
-                          {:clooq/error :type-mismatch :column (show col)})))
-        (when (c/and (c/= :enum (:element-type col)) (string? e) (seq (:enum-values col))
-                     (c/not (some #{e} (:enum-values col))))
-          (throw (ex-info (str "Invalid value " (pr-str e) " in enum array " (show col)
-                               "; allowed: " (clojure.string/join ", " (:enum-values col)))
-                          {:clooq/error :invalid-enum-value :column (show col) :value e})))))))
+(defn- describe-operand [x g]
+  (str (show x) " is "
+       (if (s/column? x)
+         (str (name (:type x)) (when g (str " (" (name g) ")")))
+         (if g (name g) "of unknown type"))))
 
-(defn- check-assign! [col v]
-  (when (c/and (c/= :array (:type col)) (literal-seq? v))
-    (check-array-elements! col v))
-  (if (nil? v)
+(defn- enum-problems [col v]
+  (when (c/and (s/column? col) (c/= :enum (:type col)) (string? v)
+               (seq (:enum-values col))
+               (c/not (some #{v} (:enum-values col))))
+    [(problem :invalid-enum-value
+              (str "Invalid value " (pr-str v) " for enum column " (show col)
+                   "; allowed: " (str/join ", " (:enum-values col)))
+              :column (show col) :value v :allowed (:enum-values col))]))
+
+(defn- pair-problems [form a b]
+  (let [ga (expr-group a)
+        gb (expr-group b)]
+    (concat
+     (when (c/and (c/not= ga :null) (c/not= gb :null) (c/not (s/compatible? ga gb)))
+       [(problem :type-mismatch
+                 (str "Type mismatch in " (show form) ": "
+                      (describe-operand a ga) ", but " (describe-operand b gb))
+                 :form (->honey form) :left-type ga :right-type gb)])
+     (enum-problems a b)
+     (enum-problems b a))))
+
+(def ^:private comparison-ops #{:= :<> :!= :< :> :<= :>=})
+
+(defn expr-problems
+  "Problems of a single HoneySQL expression vector (not recursive)."
+  [form]
+  (when (c/and (vector? form) (keyword? (first form)))
+    (let [[op a b] form]
+      (cond
+        (contains? comparison-ops op)
+        (if (c/and (contains? #{:= :<> :!=} op) (c/or (nil? a) (nil? b)))
+          [(problem :null-comparison
+                    (str "Comparison with NULL in " (show form)
+                         " is never true in SQL; use (q/is-null x) or (q/not-null x)")
+                    :form (->honey form))]
+          (pair-problems form a b))
+
+        (contains? #{:in :not-in} op)
+        (when (literal-seq? b)
+          (mapcat (fn [v]
+                    (if (nil? v)
+                      [(problem :null-comparison
+                                (str "NULL inside IN list in " (show form)
+                                     " never matches; use (q/is-null x)")
+                                :form (->honey form))]
+                      (pair-problems form a v)))
+                  b))
+
+        (contains? #{:like :ilike :not-like :not-ilike} op)
+        (if (c/and (s/column? a) (c/= :enum (:type a)))
+          [(problem :type-mismatch
+                    (str "LIKE is not defined for enum column " (show a)
+                         "; compare with = / q/in, or cast it to text")
+                    :form (->honey form))]
+          (pair-problems form a ""))
+
+        (c/= :between op)
+        (mapcat #(pair-problems form a %) (drop 2 form))))))
+
+;; ---------------------------------------------------------------------------
+;; Assignment checks (INSERT/UPDATE values: the column's malli schema)
+
+(defn- too-long? [col v]
+  (c/and (string? v) (:size col) (c/> (c/count v) (:size col))))
+
+(defn- bad-enum-value [col v]
+  (let [allowed (c/set (:enum-values col))]
+    (case (:type col)
+      :enum (when (c/and (string? v) (seq allowed) (c/not (allowed v))) v)
+      :array (when (c/and (c/= :enum (:element-type col)) (seq allowed) (sequential? v))
+               (first (filter #(c/and (string? %) (c/not (allowed %))) v)))
+      nil)))
+
+(defn- assign-problems [col v]
+  (cond
+    (nil? v)
     (when-not (:nullable? col)
-      (throw (ex-info (str "Cannot assign NULL to NOT NULL column " (show col))
-                      {:clooq/error :null-into-not-null :column (show col)})))
+      [(problem :null-into-not-null (str "Cannot assign NULL to NOT NULL column " (show col))
+                :column (show col))])
+
+    (literal-for? col v)
+    (when-not ((cm/column-validator col) v)
+      (cond
+        (bad-enum-value col v)
+        (let [bad (bad-enum-value col v)]
+          [(problem :invalid-enum-value
+                    (str "Invalid value " (pr-str bad) " for enum " (when (c/= :array (:type col)) "array ")
+                         "column " (show col) "; allowed: " (str/join ", " (:enum-values col)))
+                    :column (show col) :value bad :allowed (:enum-values col))])
+        (too-long? col v)
+        [(problem :value-too-long
+                  (str "Value too long for " (show col) " " (s/sql-type col) ": " (c/count v) " characters")
+                  :column (show col) :size (:size col) :length (c/count v))]
+        :else
+        (let [errors (me/humanize ((cm/column-explainer col) v))]
+          [(problem :type-mismatch
+                    (str "Invalid value " (pr-str v) " for " (show col) " " (s/sql-type col)
+                         ": " (pr-str errors))
+                    :column (show col) :value v :errors errors)])))
+
+    (param-form? v) nil
+
+    :else
     (let [cg (s/type-group (:type col))
-          vg (if (literal-value? col v) nil (expr-group v))]
+          vg (expr-group v)]
       (when-not (s/compatible? cg vg)
-        (throw (ex-info (str "Type mismatch assigning to " (show col) ": "
-                             (describe-operand col cg) ", but value " (describe-operand v vg))
-                        {:clooq/error :type-mismatch :column (show col)
-                         :left-type cg :right-type vg})))
-      (check-enum-value! col v)
-      (when (c/and (string? v) (:size col) (c/> (c/count v) (:size col)))
-        (throw (ex-info (str "Value too long for " (show col) " " (s/sql-type col)
-                             ": " (c/count v) " characters")
-                        {:clooq/error :value-too-long :column (show col)
-                         :size (:size col) :length (c/count v)}))))))
+        [(problem :type-mismatch
+                  (str "Type mismatch assigning to " (show col) ": "
+                       (describe-operand col cg) ", but value " (describe-operand v vg))
+                  :column (show col) :left-type cg :right-type vg)]))))
 
 ;; ---------------------------------------------------------------------------
 ;; Query validation
@@ -282,170 +315,342 @@
    (mapcat #(take-nth 2 (get q %)) join-clauses)))
 
 (defn- target-table
-  "The Table record targeted by INSERT/UPDATE, if any."
+  "The Table targeted by INSERT/UPDATE, if any."
   [q]
   (let [t (c/or (:insert-into q) (:update q))
         t (if (vector? t) (first t) t)]
     (when (s/table? t) t)))
 
-(defn- resolve-target-column [table k]
+(defn- find-column
+  "Column of `table` named by keyword/string `k`: exact name, or the same
+  name in another key style (:users/created-at, :createdAt, ...)."
+  [table k]
+  (let [n (name k)]
+    (c/or (get (:columns table) n)
+          (let [nn (keys/normalize-name n)]
+            (first (filter #(c/= nn (keys/normalize-name (:name %))) (s/columns table)))))))
+
+(defn- target-column
+  "[column problem] for a SET / VALUES key."
+  [table k]
   (cond
-    (nil? table) (when (s/column? k) k)
+    (nil? table) [(when (s/column? k) k) nil]
     (s/column? k)
     (if (c/and (c/= (:table k) (:name table)) (c/= (:schema k) (:schema table)))
-      k
-      (throw (ex-info (str "Column " (show k) " does not belong to table " (s/qualifier table))
-                      {:clooq/error :foreign-column :column (show k)})))
-    :else (s/col table k)))
+      [k nil]
+      [nil (problem :foreign-column
+                    (str "Column " (show k) " does not belong to table " (s/qualifier table))
+                    :column (show k))])
+    :else
+    (if-let [col (find-column table k)]
+      [(assoc col :table-alias (:alias table)) nil]
+      [nil (problem :unknown-column (str "Table " (s/qualifier table) " has no column " (name k))
+                    :table (s/qualifier table) :column (name k))])))
 
-(defn- check-required-columns! [table row]
-  (let [given (into #{} (map #(if (s/column? %) (:name %) (name %))) (keys row))
+(defn- missing-columns-problems [table row]
+  (let [given   (into #{} (keep #(first (target-column table %))) (keys row))
         missing (for [col (s/columns table)
-                      :when (c/and (c/not (:nullable? col))
-                                   (c/not (:has-default? col))
-                                   (c/not (:auto-increment? col))
-                                   (c/not (contains? given (:name col))))]
+                      :when (c/and (cm/required-on-insert? col)
+                                   (c/not (some #(c/= (:name col) (:name %)) given)))]
                   (:name col))]
     (when (seq missing)
-      (throw (ex-info (str "INSERT into " (s/qualifier table)
-                           " is missing required (NOT NULL, no default) columns: "
-                           (clojure.string/join ", " missing))
-                      {:clooq/error :missing-required-columns
-                       :table (s/qualifier table) :columns (vec missing)})))))
+      [(problem :missing-required-columns
+                (str "INSERT into " (s/qualifier table)
+                     " is missing required (NOT NULL, no default) columns: " (str/join ", " missing))
+                :table (s/qualifier table) :columns (vec missing))])))
 
-(declare validate-query!)
+(declare query-problems)
 
-(defn- walk-expr! [x scope]
+(defn- walk-problems [x scope]
   (cond
     (s/column? x)
     (when (c/and (seq scope) (c/not (contains? scope (s/qualifier x))))
-      (throw (ex-info (str "Column " (show x) " is used, but " (s/qualifier x)
-                           " is not in FROM/JOIN (in scope: "
-                           (clojure.string/join ", " (sort scope)) ")")
-                      {:clooq/error :column-not-in-scope
-                       :column (show x) :scope scope})))
+      [(problem :column-not-in-scope
+                (str "Column " (show x) " is used, but " (s/qualifier x)
+                     " is not in FROM/JOIN (in scope: " (str/join ", " (sort scope)) ")")
+                :column (show x) :scope scope)])
     (s/table? x) nil
-    (map? x) (validate-query! x scope)
-    (vector? x) (do (check-expr! x) (run! #(walk-expr! % scope) x))
-    (seq? x) (run! #(walk-expr! % scope) x)
+    (as-form? x) (walk-problems (nth x 1) scope)
+    (map? x) (query-problems x scope)
+    (vector? x) (concat (expr-problems x) (mapcat #(walk-problems % scope) x))
+    (seq? x) (mapcat #(walk-problems % scope) x)
     :else nil))
 
-(defn- validate-query! [q outer-scope]
+(defn- assignment-problems [target scope m]
+  (mapcat (fn [[ck cv]]
+            (let [[col p] (target-column target ck)]
+              (concat (when p [p])
+                      (when col (concat (walk-problems col scope) (assign-problems col cv)))
+                      (when-not (c/and col (literal-for? col cv)) (walk-problems cv scope)))))
+          m))
+
+(defn- query-problems [q outer-scope]
   (let [scope  (into outer-scope (mapcat ref-qualifiers) (query-refs q))
         target (target-table q)]
-    (doseq [[k v] q]
-      (case k
-        :set
-        (doseq [[ck cv] v]
-          (let [col (resolve-target-column target ck)]
-            (when col
-              (walk-expr! col scope)
-              (check-assign! col cv))
-            (when-not (literal-value? col cv) (walk-expr! cv scope))))
+    (mapcat (fn [[k v]]
+              (case k
+                :set (assignment-problems target scope v)
+                :values (mapcat (fn [row]
+                                  (if (map? row)
+                                    (concat (when (c/and target (:insert-into q))
+                                              (missing-columns-problems target row))
+                                            (assignment-problems target scope row))
+                                    (walk-problems row scope)))
+                                (as-seq v))
+                (:on-conflict :columns :do-update-set :on-duplicate-key-update) nil
+                (walk-problems v scope)))
+            q)))
 
-        :values
-        (doseq [row (as-seq v)]
-          (if (map? row)
-            (do (when (c/and target (:insert-into q)) (check-required-columns! target row))
-                (doseq [[ck cv] row]
-                  (let [col (resolve-target-column target ck)]
-                    (when col (check-assign! col cv))
-                    (when-not (literal-value? col cv) (walk-expr! cv scope)))))
-            (walk-expr! row scope)))
-
-        (:on-conflict :columns :do-update-set :on-duplicate-key-update)
-        nil
-
-        (walk-expr! v scope)))))
+(defn validate
+  "All problems of query `q` (a map or an expression) as data:
+  [{:clooq/error :type-mismatch :message \"...\" ...} ...]; [] when valid."
+  [q]
+  (vec (if (map? q) (query-problems q #{}) (walk-problems q #{}))))
 
 (defn validate!
-  "Validate a clooq/HoneySQL query map (see ns docstring). Returns the
-  query unchanged or throws ex-info with a :clooq/error key."
+  "Return `q` if it is valid; otherwise throw ex-info carrying the first
+  problem's data and all of them under :problems."
   [q]
-  (if (map? q)
-    (validate-query! q #{})
-    (walk-expr! q #{}))
+  (throw-problems (validate q))
   q)
 
 ;; ---------------------------------------------------------------------------
-;; Literal coercion by column type
+;; Coerce: literals encoded for the columns they meet
 ;;
-;; Where a literal meets a column of a known type, render it so the
-;; database accepts it regardless of how the driver types the parameter:
-;;   enum  + string        -> CAST(? AS mood)          (pgjdbc sends varchar)
-;;   array + vector        -> CAST(ARRAY[?, ?] AS int4[])
-;;   json  + map/vector/str -> CAST(? AS jsonb)         (needs clooq.types to
-;;                                                      serialize maps/vectors)
+;; A literal next to a column of known type is encoded with the column's
+;; schema (clooq.malli/db-transformer) and given the SQL shape the database
+;; accepts regardless of how the driver types a parameter:
+;;   enum  + string      -> CAST(? AS mood)               (pgjdbc sends varchar)
+;;   array + vector      -> CAST(ARRAY[?, ?] AS int4[])
+;;   json  + data        -> CAST(? AS jsonb)              (json text)
+;;   other               -> the encoded value (Instant -> OffsetDateTime, ...)
+;; Named parameters next to such columns get the cast, and remember the
+;; column so their value is encoded when bound.
 
-(deftype JsonParam [value]
-  Object
-  (equals [_ other] (c/and (instance? JsonParam other) (c/= value (.-value ^JsonParam other))))
-  (hashCode [_] (hash value))
-  (toString [_] (str "#clooq/json " (pr-str value))))
-
-(defmethod print-method JsonParam [p ^java.io.Writer w]
-  (.write w (str p)))
-
-(defn- coerce-value [col v]
-  (let [t (:type col)]
+(defn array-cast-type
+  "SQL array type of an array column for CAST: _int4 -> int4[],
+  \"billing\".\"_state\" -> \"billing\".\"state\"[], H2 INTEGER ARRAY as is."
+  [col]
+  (let [t (str (:db-type col))]
     (cond
-      (c/not (c/and (s/column? col) (:db-type col))) v
-      (c/and (c/= :enum t) (string? v))
-      [:cast v [:raw (:db-type col)]]
-      (c/and (c/= :array t) (literal-seq? v))
-      [:cast [:array v] [:raw (array-cast-type col)]]
-      (c/and (contains? #{:json :jsonb} t) (string? v))
-      [:cast v [:raw (:db-type col)]]
-      (c/and (contains? #{:json :jsonb} t) (c/or (map? v) (literal-seq? v)))
-      [:cast [:lift (->JsonParam v)] [:raw (:db-type col)]]
-      :else v)))
+      (str/starts-with? t "_") (str (subs t 1) "[]")
+      (str/includes? t ".\"_") (str (str/replace t ".\"_" ".\"") "[]")
+      :else t)))
 
-(declare coerce-literals)
+(defn- cast-type [col]
+  (case (:type col)
+    :array (array-cast-type col)
+    (:enum :json :jsonb) (:db-type col)
+    nil))
 
-(defn- coerce-compare [form]
+(defn- coerce-value [col v params]
+  (cond
+    (c/not (s/column? col)) v
+    (param-form? v)
+    (do (vswap! params assoc (second v) col)
+        (if-let [t (c/and (:db-type col) (cast-type col))] [:cast v [:raw t]] v))
+    (nil? v) v
+    (c/not (literal-for? col v)) v
+    :else
+    (let [v' ((cm/column-encoder col) v)
+          t  (c/and (:db-type col) (cast-type col))]
+      (cond
+        (c/and t (c/= :array (:type col))) [:cast [:array v'] [:raw t]]
+        t [:cast v' [:raw t]]
+        :else v'))))
+
+(declare coerce*)
+
+(defn- coerce-compare [form params]
   (if (c/and (vector? form) (keyword? (first form)))
     (let [[op a b] form]
       (cond
         (contains? comparison-ops op)
-        (c/assoc form 1 (coerce-value b a) 2 (coerce-value a b))
+        (c/assoc form 1 (coerce-value b a params) 2 (coerce-value a b params))
         (c/and (contains? #{:in :not-in} op) (literal-seq? b))
-        (c/assoc form 2 (mapv #(coerce-value a %) b))
+        (c/assoc form 2 (mapv #(coerce-value a % params) b))
         (c/= :between op)
-        (into [op a] (map #(coerce-value a %)) (drop 2 form))
+        (into [op a] (map #(coerce-value a % params)) (drop 2 form))
         :else form))
     form))
 
-(defn- coerce-assignments [m target]
+(defn- coerce-assignments [m target params]
   (into {} (map (fn [[k v]]
-                  (let [col (try (resolve-target-column target k) (catch Exception _ nil))
-                        v'  (if col (coerce-value col v) v)]
-                    [k (if (identical? v v') (coerce-literals v target) v')])))
+                  (let [[col] (target-column target k)
+                        v'    (if col (coerce-value col v params) v)]
+                    [k (if (identical? v v') (coerce* v target params) v')])))
         m))
 
-(defn- coerce-literals [x target]
+(defn- coerce* [x target params]
   (cond
     (c/or (s/column? x) (s/table? x)) x
     (map? x)
     (let [t (c/or (target-table x) target)]
       (into {} (map (fn [[k v]]
                       [k (case k
-                           :set (coerce-assignments v t)
+                           :set (coerce-assignments v t params)
                            :values (if (c/and (sequential? v) (every? map? v))
-                                     (mapv #(coerce-assignments % t) v)
-                                     (coerce-literals v t))
-                           (coerce-literals v t))]))
+                                     (mapv #(coerce-assignments % t params) v)
+                                     (coerce* v t params))
+                           (coerce* v t params))]))
             x))
-    (vector? x) (with-meta (coerce-compare (mapv #(coerce-literals % target) x)) (meta x))
-    (seq? x) (doall (map #(coerce-literals % target) x))
+    (vector? x) (coerce-compare (mapv #(coerce* % target params) x) params)
+    (seq? x) (doall (map #(coerce* % target params) x))
     :else x))
 
+(defn coerce-with-params
+  "[coerced-query {param-name column}]: see `coerce`."
+  [q]
+  (let [params (volatile! {})
+        q'     (coerce* q nil params)]
+    [q' @params]))
+
+(defn coerce
+  "Encode the literals of `q` for the columns they meet (see above)."
+  [q]
+  (first (coerce-with-params q)))
+
+;; ---------------------------------------------------------------------------
+;; Render
+
+(defn render
+  "Render a (validated, coerced) query to [sql & params] with HoneySQL.
+  `opts` are HoneySQL format options."
+  ([q] (render q nil))
+  ([q opts] (hsql/format (->honey q) opts)))
+
 (defn format
-  "Validate `q` and render it to [sql & params] via `honey.sql/format`.
-  `opts` are passed to HoneySQL (e.g. {:dialect :ansi :quoted true})."
+  "validate! + coerce + render."
   ([q] (format q nil))
+  ([q opts] (render (coerce (validate! q)) opts)))
+
+;; ---------------------------------------------------------------------------
+;; Prepare: compile once, run many
+
+(defn pg-array-literal
+  "PostgreSQL array text for a vector of (encoded) values: {\"a\",NULL}."
+  [v]
+  (str "{"
+       (str/join "," (map (fn [e]
+                            (cond
+                              (nil? e) "NULL"
+                              (sequential? e) (pg-array-literal e)
+                              :else (str "\"" (-> (str e) (str/replace "\\" "\\\\") (str/replace "\"" "\\\"")) "\"")))
+                          v))
+       "}"))
+
+(defn- param-encoder [col]
+  (let [encode (cm/column-encoder col)]
+    (if (c/= :array (:type col))
+      (fn [v] (some-> v encode pg-array-literal))
+      encode)))
+
+(deftype ^:private ParamRef [k])
+
+(defrecord Prepared [query sql params bindings result-keys result-opts])
+
+(defn- collect-param-names [x]
+  (cond
+    (param-form? x) [(second x)]
+    (c/or (s/column? x) (s/table? x)) nil
+    (map? x) (mapcat collect-param-names (concat (keys x) (vals x)))
+    (sequential? x) (mapcat collect-param-names x)
+    :else nil))
+
+(defn prepare
+  "Validate, coerce and render `q` once. Named parameters ((q/param :id))
+  are bound per execution: (q/execute! ds prepared {:params {:id 1}}); a
+  parameter next to a column is encoded (and cast) for that column.
+
+  Options:
+    :format     HoneySQL format options
+    :keys       key strategy of result rows (clooq.keys), default :default
+    :overrides  {column malli-schema} for result decoding/validation"
+  ([q] (prepare q nil))
   ([q opts]
-   (validate! q)
-   (hsql/format (->honey (coerce-literals q nil)) opts)))
+   (let [[q' param-cols] (coerce-with-params (validate! q))
+         names     (c/distinct (collect-param-names q'))
+         refs      (into {} (map (fn [k] [k (->ParamRef k)])) names)
+         [sql & ps] (render q' (c/update (:format opts) :params merge refs))
+         bindings  (vec (keep-indexed (fn [i p]
+                                        (when (instance? ParamRef p)
+                                          (let [k (.-k ^ParamRef p)]
+                                            [i k (some-> (get param-cols k) param-encoder)])))
+                                      ps))
+         ropts     (select-keys opts [:keys :overrides])
+         cols      (when (cm/returns-rows? q) (cm/result-columns q ropts))]
+     (->Prepared q sql (vec ps) bindings
+                 (when (c/and cols (c/not-any? :star? cols)) (mapv :key cols))
+                 ropts))))
+
+(defn prepared? [x] (instance? Prepared x))
+
+(defn bind
+  "[sql & params] of `prepared` with named parameter values `params`."
+  [^Prepared prepared params]
+  (let [ps (reduce (fn [ps [i k encode]]
+                     (when-not (contains? params k)
+                       (throw (ex-info (str "Missing value for parameter " k)
+                                       {:clooq/error :missing-param :param k})))
+                     (let [v (get params k)]
+                       (assoc ps i (if (c/and encode (some? v)) (encode v) v))))
+                   (:params prepared)
+                   (:bindings prepared))]
+    (into [(:sql prepared)] ps)))
+
+(defonce ^:private prepared-cache (ConcurrentHashMap.))
+
+(defn- prepared-for [q opts]
+  (if (prepared? q)
+    q
+    (cm/cached prepared-cache [q (:format opts) (:keys opts) (:overrides opts)]
+               #(prepare q opts))))
+
+;; ---------------------------------------------------------------------------
+;; Execute
+
+(def ^:private clooq-opts [:format :validate? :decode? :keys :overrides :params])
+
+(defn- finish [^Prepared p result opts one?]
+  (if (c/and (:result-opts p) (cm/returns-rows? (:query p))
+             (c/not (c/and one? (contains? result :next.jdbc/update-count))))
+    (let [q      (:query p)
+          ropts  (:result-opts p)
+          decode (if (c/false? (:decode? opts)) identity (cm/row-decoder q ropts))
+          out    (if one? (some-> result decode) (mapv decode result))]
+      (if (:validate? opts)
+        (cm/validate-result! q out (assoc ropts :one? one?))
+        out))
+    result))
+
+(defn- jdbc-opts [^Prepared p opts]
+  (cond-> (apply dissoc opts clooq-opts)
+    (c/and (c/not (:builder-fn opts)) (cm/returns-rows? (:query p)))
+    (assoc :builder-fn (cj/builder-fn (keys/strategy (get-in p [:result-opts :keys]))
+                                      (:result-keys p)))))
+
+(defn execute!
+  "Run a query map or a Prepared. Rows are decoded into application values
+  (java.time, json data, vectors) with the query's inferred result schema.
+
+  Options: next.jdbc options plus
+    :params     values of named parameters
+    :keys       key strategy of result rows (clooq.keys)
+    :overrides  {column malli-schema}
+    :decode?    false to get the values as read from JDBC
+    :validate?  check rows against the inferred schema (throws :invalid-result)
+    :format     HoneySQL format options (query maps only)"
+  ([connectable q] (execute! connectable q {}))
+  ([connectable q opts]
+   (let [p (prepared-for q opts)]
+     (finish p (jdbc/execute! connectable (bind p (:params opts)) (jdbc-opts p opts)) opts false))))
+
+(defn execute-one!
+  "Like `execute!`, returning the first row (or nil)."
+  ([connectable q] (execute-one! connectable q {}))
+  ([connectable q opts]
+   (let [p (prepared-for q opts)]
+     (finish p (jdbc/execute-one! connectable (bind p (:params opts)) (jdbc-opts p opts)) opts true))))
 
 ;; ---------------------------------------------------------------------------
 ;; Query composition
@@ -471,18 +676,30 @@
   [& parts]
   (reduce (fn [acc part] (if part (reduce add-clause acc part) acc)) {} parts))
 
-(defn- expand-selection [cols]
-  (into [] (mapcat #(if (s/table? %) (s/columns %) [%]))
+(defn- selection-item
+  "A DSL selection item in HoneySQL shape: a column/keyword stays bare,
+  (q/as x a) becomes [x a], any other expression or subquery becomes [x]
+  (a bare 2-element vector would be read by HoneySQL as [expr alias])."
+  [x]
+  (cond
+    (as-form? x) (unalias x)
+    (vector? x) [x]
+    (c/and (map? x) (c/not (s/column? x)) (c/not (s/table? x))) [x]
+    :else x))
+
+(defn- selection [cols]
+  (into [] (comp (mapcat #(if (s/table? %) (s/columns %) [%]))
+                 (map selection-item))
         (if (c/or (vector? cols) (seq? cols)) cols [cols])))
 
 (defn select
-  "SELECT `cols` (a vector of columns/expressions; a Table expands to all
-  of its columns) merged with the given clause fragments."
+  "SELECT `cols` (a vector of columns, expressions and (q/as x alias); a
+  Table expands to all of its columns) merged with the clause fragments."
   [cols & clauses]
-  (apply query {:select (expand-selection cols)} clauses))
+  (apply query {:select (selection cols)} clauses))
 
 (defn select-distinct [cols & clauses]
-  (apply query {:select-distinct (expand-selection cols)} clauses))
+  (apply query {:select-distinct (selection cols)} clauses))
 
 (defn from [& tables] {:from (vec tables)})
 
@@ -517,13 +734,14 @@
                (if (empty? xs)
                  acc
                  (let [[x y] xs]
-                   (if (contains? #{:asc :desc} y)
-                     (recur (drop 2 xs) (conj acc [x y]))
-                     (recur (rest xs) (conj acc x))))))})
+                   (cond
+                     (contains? #{:asc :desc} y) (recur (drop 2 xs) (conj acc [x y]))
+                     (vector? x) (recur (rest xs) (conj acc [x]))
+                     :else (recur (rest xs) (conj acc x))))))})
 
 (defn limit [n] {:limit n})
 (defn offset [n] {:offset n})
-(defn returning [& cols] {:returning (expand-selection (vec cols))})
+(defn returning [& cols] {:returning (selection (vec cols))})
 
 (defn with-cte
   "WITH name AS (query) fragment."
@@ -534,7 +752,7 @@
 
 (defn insert-into
   "INSERT INTO `table` the given row map (or seq of row maps). Keys may be
-  columns of `table` or keywords. Validated eagerly."
+  columns of `table` or keywords in any key style. Validated eagerly."
   [table rows & clauses]
   (let [rows (if (map? rows) [rows] (vec rows))]
     (validate! (apply query {:insert-into table :values rows} clauses))))
@@ -542,7 +760,7 @@
 (defn set
   "SET fragment for `update`: {users/email \"x\" users/age 30}."
   [m]
-  (doseq [[k v] m] (when (s/column? k) (check-assign! k v)))
+  (throw-problems (mapcat (fn [[k v]] (when (s/column? k) (assign-problems k v))) m))
   {:set m})
 
 (defn update [table & clauses]
@@ -556,9 +774,9 @@
 (defn do-update-set [& cols] {:do-update-set (vec cols)})
 
 ;; ---------------------------------------------------------------------------
-;; Expressions (validated eagerly)
+;; Expressions (checked eagerly)
 
-(defn- checked [form] (check-expr! form) (expr form))
+(defn- checked [form] (throw-problems (expr-problems form)) form)
 
 (defn =    [a b] (checked [:= a b]))
 (defn not= [a b] (checked [:<> a b]))
@@ -568,13 +786,13 @@
 (defn >=   [a b] (checked [:>= a b]))
 
 (defn and [& xs] (let [xs (remove nil? xs)]
-                   (case (c/count xs) 0 nil 1 (first xs) (expr (into [:and] xs)))))
+                   (case (c/count xs) 0 nil 1 (first xs) (into [:and] xs))))
 (defn or  [& xs] (let [xs (remove nil? xs)]
-                   (case (c/count xs) 0 nil 1 (first xs) (expr (into [:or] xs)))))
-(defn not [x] (expr [:not x]))
+                   (case (c/count xs) 0 nil 1 (first xs) (into [:or] xs))))
+(defn not [x] [:not x])
 
-(defn is-null  [x] (expr [:is x nil]))
-(defn not-null [x] (expr [:is-not x nil]))
+(defn is-null  [x] [:is x nil])
+(defn not-null [x] [:is-not x nil])
 
 (defn in
   "x IN (values...) or x IN (subquery map)."
@@ -583,25 +801,28 @@
 (defn like   [x pattern] (checked [:like x pattern]))
 (defn ilike  [x pattern] (checked [:ilike x pattern]))
 (defn between [x lo hi] (checked [:between x lo hi]))
-(defn exists [subquery] (expr [:exists subquery]))
+(defn exists [subquery] [:exists subquery])
 
 (defn count
-  ([] (expr [:count :*]))
-  ([x] (expr [:count x])))
-(defn count-distinct [x] (expr [:count [:distinct x]]))
-(defn sum [x] (expr [:sum x]))
-(defn avg [x] (expr [:avg x]))
-(defn min [x] (expr [:min x]))
-(defn max [x] (expr [:max x]))
-(defn coalesce [& xs] (expr (into [:coalesce] xs)))
+  ([] [:count :*])
+  ([x] [:count x]))
+(defn count-distinct [x] [:count [:distinct x]])
+(defn sum [x] [:sum x])
+(defn avg [x] [:avg x])
+(defn min [x] [:min x])
+(defn max [x] [:max x])
+(defn coalesce [& xs] (into [:coalesce] xs))
 
 (defn as
-  "Alias an expression in a selection: (q/as (q/count) :n)."
-  [x alias] [x (keyword (name alias))])
+  "Alias an expression in a selection: (q/as (q/count) :n). Plain data:
+  [:clooq/as expr alias], rendered as HoneySQL's [expr alias]."
+  [x alias] [:clooq/as x (keyword (name alias))])
 
-(defn call "Arbitrary SQL function call." [f & args] (expr (into [(keyword (name f))] args)))
-(defn raw "Raw SQL fragment (escape hatch, not validated)." [sql] (expr [:raw sql]))
-(defn param "Named parameter, supplied via {:params {...}} format option." [k] (expr [:param k]))
+(defn call "Arbitrary SQL function call." [f & args] (into [(keyword (name f))] args))
+(defn raw "Raw SQL fragment (escape hatch, not validated)." [sql] [:raw sql])
+(defn param
+  "Named parameter of a prepared query, bound with {:params {k value}}."
+  [k] [:param k])
 
 (defn on-fk
   "Join condition derived from a foreign key between tables `a` and `b`
@@ -623,37 +844,6 @@
            (apply and (map (fn [fc tc] (= (s/col from fc) (s/col to tc)))
                            (:columns fk) (get-in fk [:references :columns]))))
        (throw (ex-info (str "Several foreign keys between " (s/qualifier a) " and " (s/qualifier b)
-                            ": " (clojure.string/join ", " (map (comp :name last) found))
+                            ": " (str/join ", " (map (comp :name last) found))
                             " — pass the fk name")
                        {:clooq/error :ambiguous-foreign-key}))))))
-
-;; ---------------------------------------------------------------------------
-;; Execution via next.jdbc
-
-(def ^:private clooq-opts [:format :validate? :keys])
-
-(defn- validate-result [q result opts one?]
-  (if (c/and (:validate? opts) (map? q) (c/or (:select q) (:select-distinct q)))
-    ((requiring-resolve 'clooq.malli/validate-result!)
-     q result (assoc (select-keys opts [:keys]) :one? one?))
-    result))
-
-(defn execute!
-  "Format (with validation) and run `q` via next.jdbc. `opts` are next.jdbc
-  options plus:
-    :format     HoneySQL format options
-    :validate?  check the rows against the query's inferred result schema
-                (clooq.malli; read with the clooq.types builder)
-    :keys       :qualified (default) | :unqualified — key style of the
-                builder, for :validate?"
-  ([connectable q] (execute! connectable q {}))
-  ([connectable q opts]
-   (-> (jdbc/execute! connectable (format q (:format opts)) (apply dissoc opts clooq-opts))
-       (as-> rows (validate-result q rows opts false)))))
-
-(defn execute-one!
-  "Like `execute!`, returning the first row (or nil)."
-  ([connectable q] (execute-one! connectable q {}))
-  ([connectable q opts]
-   (-> (jdbc/execute-one! connectable (format q (:format opts)) (apply dissoc opts clooq-opts))
-       (as-> row (validate-result q row opts true)))))

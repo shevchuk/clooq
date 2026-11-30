@@ -5,7 +5,9 @@
   (or table alias) it belongs to, its SQL type and nullability. Generated
   namespaces simply `def` these values, so a typo in a column name is an
   unresolved var — caught by the compiler and by clj-kondo."
-  (:require [clojure.string :as str]))
+  (:require [clojure.edn]
+            [clojure.java.io]
+            [clojure.string :as str]))
 
 ;; columns is a map name -> Column; column-order keeps declaration order.
 (defrecord Table [name schema alias columns column-order primary-key unique-keys foreign-keys])
@@ -226,10 +228,33 @@
        (when-not (:nullable? c) " NOT NULL")
        (when (:primary-key? c) " PK")))
 
-(defmethod print-method Column [c ^java.io.Writer w]
-  (.write w (str "#clooq/column[" (describe c) "]")))
+;; ---------------------------------------------------------------------------
+;; Schema snapshots: the schema as data, without generated code
 
-(defmethod print-method Table [t ^java.io.Writer w]
-  (.write w (str "#clooq/table[" (qualifier t)
-                 (when (:alias t) (str " (" (:name t) ")"))
-                 " " (count (:columns t)) " columns]")))
+(defn tables
+  "{qualified-name Table} for introspected schema data ({:tables [...]}),
+  e.g. {\"users\" #clooq.schema.Table{...} \"billing.invoices\" ...}."
+  [schema-data]
+  (into {} (map (fn [t] (let [tbl (table t)] [(qualifier tbl) tbl]))) (:tables schema-data)))
+
+(defn read-snapshot
+  "Read schema data from an EDN snapshot written by clooq.codegen: a file
+  path, a java.io.File, a URL or a classpath resource name."
+  [source]
+  (let [url (cond
+              (instance? java.net.URL source) source
+              (instance? java.io.File source) (.toURL (.toURI ^java.io.File source))
+              (.isFile (java.io.File. (str source))) (.toURL (.toURI (java.io.File. (str source))))
+              :else (or (clojure.java.io/resource (str source))
+                        (throw (ex-info (str "Schema snapshot not found: " source)
+                                        {:clooq/error :snapshot-not-found :source source}))))]
+    (with-open [r (java.io.PushbackReader. (clojure.java.io/reader url))]
+      (clojure.edn/read r))))
+
+(defn load-snapshot
+  "Tables of an EDN snapshot, by qualified name (see `tables`). Use it at
+  runtime instead of generated namespaces:
+    (def db (s/load-snapshot \"clooq/schema.edn\"))
+    (s/col (db \"users\") :email)"
+  [source]
+  (tables (read-snapshot source)))

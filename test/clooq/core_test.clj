@@ -1,5 +1,6 @@
 (ns clooq.core-test
   (:require [clojure.test :refer [deftest is testing]]
+            [clojure.walk]
             [clooq.core :as q]
             [clooq.schema :as s]
             [clooq.fixtures :refer [users orders u-id u-email u-age u-status
@@ -223,18 +224,110 @@
     (is (= "INTEGER ARRAY" (q/array-cast-type {:db-type "INTEGER ARRAY"})))))
 
 (deftest json-values
-  (testing "maps and vectors for json columns become a JsonParam cast to the column type"
-    (let [[sql p] (q/format (q/insert-into docs {d-data {:a 1 :tags ["x"]}}))]
-      (is (= "INSERT INTO docs (data) VALUES (CAST(? AS jsonb))" sql))
-      (is (instance? clooq.core.JsonParam p))
-      (is (= (q/->JsonParam {:a 1 :tags ["x"]}) p)))
-    (is (= ["UPDATE docs SET data = CAST(? AS jsonb)" (q/->JsonParam [1 2])]
+  (testing "json values are encoded by the column's schema: data -> JSON text, cast to the column type"
+    (is (= ["INSERT INTO docs (data) VALUES (CAST(? AS jsonb))" "{\"a\":1,\"tags\":[\"x\"]}"]
+           (q/format (q/insert-into docs {d-data {:a 1 :tags ["x"]}}))))
+    (is (= ["UPDATE docs SET data = CAST(? AS jsonb)" "[1,2]"]
            (q/format (q/update docs (q/set {d-data [1 2]}))))))
-  (testing "a JSON string is cast directly"
-    (is (= ["UPDATE docs SET data = CAST(? AS jsonb)" "{\"a\":1}"]
-           (q/format (q/update docs (q/set {d-data "{\"a\":1}"}))))))
+  (testing "a string is a JSON string value, like any other data"
+    (is (= ["UPDATE docs SET data = CAST(? AS jsonb)" "\"hello\""]
+           (q/format (q/update docs (q/set {d-data "hello"}))))))
   (testing "json maps are data, not subqueries: clause-like keys are not validated"
     (is (string? (first (q/format (q/insert-into docs {d-data {:values [1] :where "x" :select nil}})))))))
+
+(deftest values-are-encoded-for-their-columns
+  (let [inst (java.time.Instant/parse "2026-01-02T03:04:05Z")
+        odt  (java.time.OffsetDateTime/ofInstant inst java.time.ZoneOffset/UTC)]
+    (is (= ["UPDATE users SET created_at = ? WHERE users.created_at < ?" odt odt]
+           (q/format (q/update users (q/set {u-created-at inst}) (q/where (q/< u-created-at inst)))))
+        "Instant -> OffsetDateTime, in assignments and comparisons")))
+
+(deftest assignments-use-the-column-schema
+  (testing "values must be what the column's schema says"
+    (throws-kind? :type-mismatch (q/set {u-created-at (java.time.LocalDate/of 2026 1 1)}))
+    (throws-kind? :type-mismatch (q/set {u-age 1.5}))
+    (throws-kind? :type-mismatch (q/set {u-age 3000000000}) )
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid value 1.5 for users.age .*should be an int"
+                          (q/set {u-age 1.5}))))
+  (testing "expressions are checked for type compatibility only"
+    (is (map? (q/set {u-age [:+ u-age 1]})))
+    (throws-kind? :type-mismatch (q/set {u-age u-email}))))
+
+(deftest problems-are-data
+  (let [problems (q/validate {:select [o-total]
+                              :from [users]
+                              :where [:and [:= u-id "x"] [:= u-age nil]]})]
+    (is (= #{:column-not-in-scope :type-mismatch :null-comparison} (set (map :clooq/error problems)))
+        "every problem is reported, not just the first")
+    (is (every? string? (map :message problems))))
+  (is (= [] (q/validate (q/select [u-id] (q/from users)))))
+  (testing "validate! throws the first problem with all of them attached"
+    (let [e (try (q/validate! {:select [o-total] :from [users] :where [:= u-id "x"]}) nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+      (is (= :column-not-in-scope (:clooq/error (ex-data e))))
+      (is (= 2 (count (:problems (ex-data e)))))
+      (is (re-find #"and 1 more problem" (ex-message e)))))
+  (testing "INSERT problems are all collected too"
+    (is (= #{:missing-required-columns :unknown-column :type-mismatch}
+           (set (map :clooq/error (q/validate {:insert-into users
+                                               :values [{:age "x" :nickname "y"}]})))))))
+
+(deftest steps-are-separate
+  (let [qm (q/select [t-id] (q/from tickets) (q/where (q/= t-mood "sad")))]
+    (testing "coerce encodes literals into their SQL shape, as data"
+      (is (= [:= t-mood [:cast "sad" [:raw "mood"]]] (:where (q/coerce qm)))))
+    (testing "render only renders"
+      (is (= ["SELECT tickets.id FROM tickets WHERE tickets.mood = ?" "sad"] (q/render qm))))
+    (testing "format = validate! + coerce + render"
+      (is (= (q/render (q/coerce qm)) (q/format qm))))))
+
+(deftest selections-are-plain-data
+  (testing "DSL expressions in a SELECT list are wrapped at construction ([expr]), aliases are pairs"
+    (is (= [[[:count :*]] [u-email :mail] [[:max u-age]]]
+           (:select (q/select [(q/count) (q/as u-email :mail) (q/max u-age)] (q/from users))))))
+  (is (= ["SELECT COUNT(*), users.email AS mail FROM users"]
+         (q/format (q/select [(q/count) (q/as u-email :mail)] (q/from users)))))
+  (is (= ["SELECT users.age > ? FROM users" 18] (q/format (q/select [(q/> u-age 18)] (q/from users)))))
+  (is (= ["SELECT users.email FROM users GROUP BY users.email ORDER BY COUNT(*) ASC, MAX(users.age) ASC"]
+         (q/format (q/select [u-email] (q/from users) (q/group-by u-email)
+                             (q/order-by (q/count) :asc (q/max u-age))))))
+  (is (= ["INSERT INTO users (email) VALUES (?) RETURNING users.id, NOW()" "a"]
+         (q/format (q/insert-into users {u-email "a"} (q/returning u-id (q/call :now))))))
+  (testing "q/as is data and works in a hand-written map too"
+    (is (= [:clooq/as u-email :mail] (q/as u-email :mail)))
+    (is (= ["SELECT users.email AS mail FROM users"]
+           (q/format {:select [(q/as u-email :mail)] :from [users]}))))
+  (testing "no meaning in metadata: a query that went through pr-str/read-string renders the same"
+    (let [qm   (q/select [(q/count) (q/as (q/sum o-total) :spent)] (q/from orders))
+          ->kw (fn [x] (clojure.walk/postwalk #(if (s/column? %) (keyword (str (:table %) "." (:name %))) %) x))
+          read (read-string (pr-str (->kw qm)))]
+      (is (= (q/format (->kw qm)) (q/format read))))))
+
+(deftest prepared-queries
+  (let [p (q/prepare (q/select [u-email] (q/from users)
+                               (q/where (q/= u-id (q/param :id)) (q/> u-created-at (q/param :since)))))]
+    (is (q/prepared? p))
+    (is (= "SELECT users.email FROM users WHERE (users.id = ?) AND (users.created_at > ?)" (:sql p)))
+    (let [inst (java.time.Instant/parse "2026-01-01T00:00:00Z")]
+      (is (= [(:sql p) 7 (java.time.OffsetDateTime/ofInstant inst java.time.ZoneOffset/UTC)]
+             (q/bind p {:id 7 :since inst}))
+          "parameters next to a column are encoded for it"))
+    (is (= :missing-param (error-kind #(q/bind p {:id 1}))))
+    (is (= [:users/email] (:result-keys p)) "result keys are decided once"))
+  (testing "parameters for enum, json and array columns get the column's cast and encoding"
+    (let [p (q/prepare (q/update docs (q/set {d-moods (q/param :moods) d-data (q/param :data)})
+                                 (q/where (q/= d-id (q/param :id)))))]
+      (is (= "UPDATE docs SET moods = CAST(? AS mood[]), data = CAST(? AS jsonb) WHERE docs.id = ?" (:sql p)))
+      (is (= [(:sql p) "{\"sad\",NULL}" "{\"a\":1}" 3] (q/bind p {:moods ["sad" nil] :data {:a 1} :id 3})))))
+  (testing "literals are encoded at prepare time, parameters at bind time"
+    (let [p (q/prepare (q/select [t-id] (q/from tickets)
+                                 (q/where (q/= t-mood "sad") (q/= t-code (q/param :code)))))]
+      (is (= [(:sql p) "sad" "x1"] (q/bind p {:code "x1"}))))))
+
+(deftest pg-array-literals
+  (is (= "{}" (q/pg-array-literal [])))
+  (is (= "{\"a\",NULL,\"b\\\"c\",\"d\\\\e\"}" (q/pg-array-literal ["a" nil "b\"c" "d\\e"])))
+  (is (= "{{\"1\",\"2\"},{\"3\",\"4\"}}" (q/pg-array-literal [[1 2] [3 4]]))))
 
 (deftest dialect-options-pass-through
   (is (= ["SELECT \"users\".\"email\" FROM \"users\""]

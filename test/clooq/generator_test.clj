@@ -44,12 +44,12 @@
               {:name "dflt" :type :text :has-default? true}]
     :primary-key ["id"]}))
 
-(def samples (gen/sample (cg/insert-generator every-type {:optional :all}) 300))
+(def samples (gen/sample (cg/insert-generator every-type {:optional :all :keys :unqualified}) 300))
 
 (defn- values [k] (keep k samples))
 
 (deftest generated-rows-validate-against-insert-schema
-  (let [schema (cm/insert every-type)]
+  (let [schema (cm/insert every-type {:keys :unqualified})]
     (doseq [row samples]
       (is (m/validate schema row) (pr-str row)))))
 
@@ -90,22 +90,22 @@
 
 (deftest optional-columns-and-generated-columns
   (testing ":optional :none — only required columns"
-    (let [rows (gen/sample (cg/insert-generator users {:optional :none}) 20)]
+    (let [rows (gen/sample (cg/insert-generator users {:optional :none :keys :unqualified}) 20)]
       (is (every? #(= #{:email} (set (keys %))) rows))))
   (testing ":optional :all — every non-generated column"
-    (let [rows (gen/sample (cg/insert-generator users {:optional :all}) 20)]
+    (let [rows (gen/sample (cg/insert-generator users {:optional :all :keys :unqualified}) 20)]
       (is (every? #(= #{:email :age :status :manager_id :created_at} (set (keys %))) rows))))
   (testing ":optional :random — a mix"
-    (let [key-sets (set (map (comp set keys) (gen/sample (cg/insert-generator users) 100)))]
+    (let [key-sets (set (map (comp set keys) (gen/sample (cg/insert-generator users {:keys :unqualified}) 100)))]
       (is (< 1 (count key-sets)))
       (is (every? :email key-sets))))
   (testing "identity columns are left out unless asked for"
-    (is (not-any? :id (gen/sample (cg/insert-generator users {:optional :all}) 20)))
-    (is (every? :id (gen/sample (cg/insert-generator users {:optional :all :include-generated? true}) 20))))
+    (is (not-any? :id (gen/sample (cg/insert-generator users {:optional :all :keys :unqualified}) 20)))
+    (is (every? :id (gen/sample (cg/insert-generator users {:optional :all :include-generated? true :keys :unqualified}) 20))))
   (testing "key options"
-    (is (every? :users/email (gen/sample (cg/insert-generator users {:keys :qualified}) 10)))
+    (is (every? :users/email (gen/sample (cg/insert-generator users) 10)))
     (is (every? #(= #{:email} (set (keys %)))
-                (gen/sample (cg/insert-generator users {:only [:email] :optional :all}) 10)))))
+                (gen/sample (cg/insert-generator users {:only [:email] :optional :all :keys :unqualified}) 10)))))
 
 (deftest overrides
   (let [t   (s/table {:name "o" :columns [{:name "user_id" :type :bigint}
@@ -115,7 +115,7 @@
     (testing "NOT NULL column without a generator asks for an override"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"pass an :overrides schema"
                             (cg/insert-generator t))))
-    (let [rows (gen/sample (cg/insert-generator t {:overrides {uid [:enum 1 2 3]
+    (let [rows (gen/sample (cg/insert-generator t {:keys :unqualified :overrides {uid [:enum 1 2 3]
                                                                geo [:= "POINT(0 0)"]}}) 50)]
       (is (every? #(contains? #{1 2 3} (:user_id %)) rows) "FK pinned to existing ids")
       (is (every? #(= "POINT(0 0)" (:g %)) rows)))))
@@ -131,7 +131,7 @@
                     :primary-key ["id"]
                     :unique-keys [["code"] ["kind"] ["ext"] ["x" "y"]]})]
     (testing "duplicates are repaired, within the column's limits"
-      (let [out (cg/make-unique t nil [{:id 1 :code "abcd" :x 1 :y 1}
+      (let [out (cg/make-unique t {:keys :unqualified} [{:id 1 :code "abcd" :x 1 :y 1}
                                        {:id 1 :code "abcd" :x 1 :y 1}
                                        {:id 1 :code "abcd" :x 2 :y 1}])]
         (is (= 3 (count out)) "all rows could be repaired")
@@ -142,13 +142,13 @@
         (is (every? #(re-matches #"ab~\d+" (:code %)) (rest out)) "suffix replaces the tail")))
     (testing "values that can't be varied (enums) drop the row"
       (is (= [{:id 1 :kind "a"} {:id 2 :kind "b"}]
-             (cg/make-unique t nil [{:id 1 :kind "a"} {:id 2 :kind "b"} {:id 3 :kind "a"}]))))
+             (cg/make-unique t {:keys :unqualified} [{:id 1 :kind "a"} {:id 2 :kind "b"} {:id 3 :kind "a"}]))))
     (testing "NULLs never collide"
-      (is (= 3 (count (cg/make-unique t nil [{:id 1 :ext nil} {:id 2 :ext nil} {:id 3}])))))
+      (is (= 3 (count (cg/make-unique t {:keys :unqualified} [{:id 1 :ext nil} {:id 2 :ext nil} {:id 3}])))))
     (testing "composite keys collide only on the full tuple"
-      (is (= 3 (count (cg/make-unique t nil [{:id 1 :x 1 :y 1} {:id 2 :x 1 :y 2} {:id 3 :x 2 :y 1}])))))
+      (is (= 3 (count (cg/make-unique t {:keys :unqualified} [{:id 1 :x 1 :y 1} {:id 2 :x 1 :y 2} {:id 3 :x 2 :y 1}])))))
     (testing "generated batches never collide on any unique key"
-      (let [rows (cg/sample-rows t 200 {:optional :all
+      (let [rows (cg/sample-rows t 200 {:keys :unqualified :optional :all
                                         :overrides {(s/col t "kind") [:enum "a" "b"]}})]
         (is (<= 2 (count rows) 200))
         (doseq [cols [[:id] [:code] [:kind] [:x :y]]]
@@ -160,7 +160,7 @@
                     :columns [{:name "email" :type :text :db-type "citext"}
                               {:name "nick" :type :text :db-type "text"}]
                     :unique-keys [["email"] ["nick"]]})
-        rows (cg/make-unique t nil [{:email "Ann@x.io" :nick "a"}
+        rows (cg/make-unique t {:keys :unqualified} [{:email "Ann@x.io" :nick "a"}
                                     {:email "ann@X.IO" :nick "A"}])]
     (is (= 2 (count rows)))
     (is (= 2 (count (distinct (map (comp str/lower-case :email) rows))))
@@ -176,7 +176,7 @@
                   (prop/for-all [rows (gen/vector (gen/hash-map :a (gen/choose -3 3)
                                                                 :b (gen/elements ["x" "y" "zz" "abc"]))
                                                   0 30)]
-                    (let [out (cg/make-unique t nil rows)]
+                    (let [out (cg/make-unique t {:keys :unqualified} rows)]
                       (and (= (count out) (count (distinct (map :a out))))
                            (= (count out) (count (distinct (map :b out))))
                            (every? #(<= (count (:b %)) 3) out)))))]

@@ -243,30 +243,77 @@
                                     password (assoc :password password)))
     :else (throw (ex-info "Provide :jdbc-url, :db or :datasource" {:clooq/error :missing-option}))))
 
+;; ---------------------------------------------------------------------------
+;; The snapshot is the source of truth: DB -> snapshot EDN -> code
+
+(def default-snapshot
+  "Where the schema snapshot lives unless :snapshot says otherwise. On the
+  classpath (resources/) so `clooq.schema/load-snapshot` finds it at runtime."
+  "resources/clooq/schema.edn")
+
+(defn- snapshot-path [opts]
+  (or (:snapshot opts) default-snapshot))
+
+(defn write-snapshot!
+  "Write schema data as the EDN snapshot at `path`."
+  [schema path]
+  (io/make-parents (io/file path))
+  (spit path (pprint-str schema))
+  path)
+
+(defn snapshot!
+  "Introspect a database and write the schema snapshot (EDN). Returns the
+  schema data. Options: connection, introspection and :snapshot (path,
+  default resources/clooq/schema.edn)."
+  [opts]
+  (let [schema (introspect/introspect (->datasource opts) opts)
+        path   (write-snapshot! schema (snapshot-path opts))]
+    (println (str "clooq: wrote schema snapshot " path " (" (count (:tables schema)) " tables)"))
+    schema))
+
+(defn- report-generated [result]
+  (println (str "clooq: generated " (count (:written result)) " namespace(s)"
+                (when (seq (:deleted result))
+                  (str ", deleted " (count (:deleted result)) " stale file(s)"))))
+  (doseq [f (:written result)] (println "  +" f))
+  (doseq [f (:deleted result)] (println "  -" f))
+  result)
+
+(defn generate-from-snapshot!
+  "Generate namespaces from the schema snapshot, without a database:
+
+    clojure -X:codegen :ns-prefix myapp.db
+
+  Options: :snapshot (path or classpath resource), :ns-prefix, :out-dir, :clean?."
+  [opts]
+  (report-generated
+   (generate-from-schema (s/read-snapshot (snapshot-path opts)) (dissoc opts :snapshot))))
+
 (defn generate!
-  "Introspect a database and generate namespaces. Usable with -X:
+  "Introspect a database, write the snapshot, generate namespaces from it.
+  Usable with -X:
 
     clojure -X:postgres:gen :jdbc-url '\"jdbc:postgresql://localhost/app?user=app\"' \\
             :ns-prefix myapp.db :out-dir '\"src\"'
 
   Options: connection (:jdbc-url [+ :user :password] | :db | :datasource),
-  introspection (:schemas :include :exclude :table-types :default-schemas)
-  and generation (:ns-prefix :out-dir :clean? :snapshot)."
+  introspection (:schemas :include :exclude :table-types :default-schemas),
+  :snapshot (default resources/clooq/schema.edn) and generation
+  (:ns-prefix :out-dir :clean?)."
   [opts]
-  (let [schema (introspect/introspect (->datasource opts) opts)
-        result (generate-from-schema schema opts)]
-    (println (str "clooq: generated " (count (:written result)) " namespace(s)"
-                  (when (seq (:deleted result))
-                    (str ", deleted " (count (:deleted result)) " stale file(s)"))))
-    (doseq [f (:written result)] (println "  +" f))
-    (doseq [f (:deleted result)] (println "  -" f))
-    result))
+  (let [schema (snapshot! opts)]
+    (report-generated (generate-from-schema schema (dissoc opts :snapshot)))))
 
 (defn check
-  "Introspect a database and compare it with the generated code on disk
-  (see `check-schema`); writes nothing. Same options as `generate!`."
+  "Introspect a database and compare it with the snapshot and the generated
+  code on disk (see `check-schema`); writes nothing. Same options as
+  `generate!` (:snapshot defaults to resources/clooq/schema.edn; pass
+  :snapshot false to skip comparing it)."
   [opts]
-  (check-schema (introspect/introspect (->datasource opts) opts) opts))
+  (check-schema (introspect/introspect (->datasource opts) opts)
+                (if (false? (:snapshot opts))
+                  (dissoc opts :snapshot)
+                  (assoc opts :snapshot (snapshot-path opts)))))
 
 (defn check!
   "Drift check for CI: fails when the generated code no longer matches the

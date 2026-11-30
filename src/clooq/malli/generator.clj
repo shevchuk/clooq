@@ -183,7 +183,7 @@
     :include-generated?  also generate identity/serial columns"
   ([table] (insert-generator table nil))
   ([table opts]
-   (let [k        (cm/key-fn (get opts :keys :unqualified))
+   (let [k        (cm/key-fn (:keys opts))
          cols     (generated-columns table opts)
          required (filterv cm/required-on-insert? cols)
          optional (filterv (complement cm/required-on-insert?) cols)
@@ -233,7 +233,7 @@
   "Adjust `rows` so no two of them collide on any unique key of `table`
   (rows that can't be fixed are dropped). NULLs never collide."
   [table opts rows]
-  (let [k     (cm/key-fn (get opts :keys :unqualified))
+  (let [k     (cm/key-fn (:keys opts))
         ukeys (mapv (fn [names] (mapv #(s/col table %) names)) (:unique-keys table))
         ;; what the database compares: citext ignores case
         dbval (fn [col v]

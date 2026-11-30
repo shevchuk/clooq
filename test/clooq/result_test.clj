@@ -3,12 +3,10 @@
   (:require [clojure.test :refer [deftest is testing]]
             [malli.core :as m]
             [next.jdbc :as jdbc]
-            [next.jdbc.result-set :as rs]
             [clojure.string]
             [clooq.core :as q]
             [clooq.malli :as cm]
             [clooq.schema :as s]
-            [clooq.types :as ct]
             [clooq.fixtures :refer [users orders u-id u-email u-age u-created-at
                                     o-id o-user-id o-total]]))
 
@@ -19,7 +17,7 @@
 (defn- entry-map [q & [opts]] (into {} (map vec) (entries q opts)))
 
 (deftest plain-columns
-  (is (= [:map {:closed true}
+  (is (= [:map {}
           [:users/id :int]
           [:users/email :string]
           [:users/age [:maybe int4]]]
@@ -70,7 +68,7 @@
     (is (= int4 (:age0 m)) "COALESCE with a non-null argument is not nilable")
     (is (= [:maybe int4] (:either m)) "COALESCE of nullable columns stays nilable")))
 
-(deftest keys-follow-next-jdbc
+(deftest keys-follow-the-query
   (testing "aliased column: qualified by the real table; computed expression: unqualified"
     (is (= [:users/mail :n]
            (map first (entries (q/select [(q/as u-email :mail) (q/as (q/count) :n)]
@@ -103,15 +101,15 @@
                       (q/from users) (q/group-by u-email u-created-at))]
       (is (= [:users/email :users/created-at :row-count] (map first (entries q {:keys :kebab}))))
       (is (= [:email :created-at :row-count] (map first (entries q {:keys :unqualified-kebab}))))))
-  (testing ":keys as a function of the qualified key"
+  (testing ":keys as a function of [table label]"
     (is (= [:EMAIL] (map first (entries (q/select [u-email] (q/from users))
-                                        {:keys #(keyword (clojure.string/upper-case (name %)))})))))
+                                        {:keys (fn [_ label] (keyword (clojure.string/upper-case label)))})))))
   (testing "unaliased expressions get the column name PostgreSQL gives them"
     (is (= [:count :max :now :coalesce :exists :case :?column?]
            (map first (entries (q/select [(q/count) (q/max u-age) (q/call :now) (q/coalesce u-age 0)
                                           (q/exists (q/select [o-id] (q/from orders)))
-                                          [[:case [:> u-age 1] 1 :else 2]]
-                                          [[:+ u-age 1]] (q/> u-age 1)]
+                                          [:case [:> u-age 1] 1 :else 2]
+                                          [:+ u-age 1] (q/> u-age 1)]
                                          (q/from users) (q/group-by u-age)))))
         "(two ?column? entries: the later one wins, as in next.jdbc)")
     (is (= [:max] (map first (entries (q/select [(q/select [(q/max o-total)] (q/from orders))] (q/from users)))))
@@ -137,11 +135,12 @@
     (is (= [:maybe :boolean] (:adult m)))))
 
 (deftest options
-  (is (= {} (second (cm/result-row-form (q/select [u-id] (q/from users)) {:closed? false}))))
+  (is (= {} (second (cm/result-row-form (q/select [u-id] (q/from users))))) "open by default")
+  (is (= {:closed true} (second (cm/result-row-form (q/select [u-id] (q/from users)) {:closed? true}))))
   (testing "overrides apply to result columns"
     (let [t (s/table {:name "p" :columns [{:name "profile" :type :jsonb :nullable? true}]})
           c (s/col t :profile)]
-      (is (= [[:p/profile [:maybe [:map [:theme :string]]]]]
+      (is (= [[:p/profile [:maybe [:map {:clooq/json true} [:theme :string]]]]]
              (entries (q/select [c] (q/from t)) {:overrides {c [:map [:theme :string]]}})))))
   (is (thrown? clojure.lang.ExceptionInfo (cm/result-row-form (q/delete-from users))))
   (is (m/schema? (cm/result (q/select [u-id] (q/from users)))))
@@ -168,6 +167,13 @@
    "INSERT INTO users (id, email, age) VALUES (1, 'ann@x.io', 30), (2, 'bob@x.io', NULL)"
    "INSERT INTO orders (id, user_id, total) VALUES (1, 1, 10.5)"])
 
+(deftest returning-rows
+  (testing "RETURNING is described like a SELECT from the target table"
+    (is (= {:users/id :int :users/created_at :time/instant :now :any}
+           (entry-map (q/insert-into users {u-email "a"} (q/returning u-id u-created-at (q/call :now))))))
+    (is (= {:orders/total dec-free}
+           (entry-map (q/delete-from orders (q/where (q/= o-id 1)) (q/returning o-total)))))))
+
 (deftest validate-option
   (with-open [conn (jdbc/get-connection
                     (jdbc/get-datasource {:jdbcUrl (str "jdbc:h2:mem:res" (System/nanoTime)
@@ -175,42 +181,38 @@
     (doseq [stmt h2-ddl] (jdbc/execute! conn [stmt]))
     (let [left (q/select [u-email u-created-at o-total] (q/from users)
                          (q/left-join orders (q/on-fk orders users)) (q/order-by u-email))]
-      (testing "rows read with clooq.types match, including LEFT JOIN NULLs"
-        (let [rows (q/execute! conn left {:builder-fn ct/as-maps :validate? true})]
+      (testing "decoded rows match their schema, including LEFT JOIN NULLs"
+        (let [rows (q/execute! conn left {:validate? true})]
           (is (= 2 (count rows)))
+          (is (instance? java.time.Instant (:users/created_at (first rows))))
           (is (nil? (:orders/total (second rows))))))
       (testing "execute-one! validates a single row"
-        (is (map? (q/execute-one! conn left {:builder-fn ct/as-maps :validate? true}))))
-      (testing ":keys :unqualified with the unqualified builder"
-        (is (= 2 (count (q/execute! conn left {:builder-fn ct/as-unqualified-maps
-                                                :validate? true :keys :unqualified})))))
-      (testing "kebab builders, with aliases"
+        (is (map? (q/execute-one! conn left {:validate? true}))))
+      (testing "key strategies, with aliases: keys come from the query, so H2 and PostgreSQL agree"
         (let [q (q/select [u-email u-created-at (q/as o-total :order-total) (q/as (q/count) :row-count)]
                           (q/from users) (q/left-join orders (q/on-fk orders users))
                           (q/group-by u-email u-created-at o-total))]
+          (is (= #{:users/email :users/created_at :orders/order_total :row_count}
+                 (set (keys (first (q/execute! conn q {:validate? true}))))))
           (is (= #{:email :created-at :order-total :row-count}
-                 (set (keys (first (q/execute! conn q {:builder-fn (ct/builder rs/as-unqualified-kebab-maps)
-                                                       :validate? true :keys :unqualified-kebab}))))))
-          ;; (H2 reports no table for an aliased column, PostgreSQL does: see postgres-test)
-          (is (= #{:users/email :users/created-at :orders/total :row-count}
-                 (set (keys (first (q/execute! conn (assoc q :select (assoc (:select q) 2 o-total))
-                                               {:builder-fn (ct/builder rs/as-kebab-maps)
-                                                :validate? true :keys :kebab}))))))
-          (is (= #{:email :created_at :order_total :row_count}
-                 (set (keys (first (q/execute! conn q {:builder-fn ct/as-unqualified-maps
-                                                       :validate? true :keys :unqualified}))))))))
-      (testing "without the clooq.types builder, java.time mismatches are reported"
-        (let [e (try (q/execute! conn left {:validate? true}) nil
+                 (set (keys (first (q/execute! conn q {:validate? true :keys :unqualified-kebab}))))))
+          (is (= #{:users/email :users/created-at :orders/order-total :row-count}
+                 (set (keys (first (q/execute! conn q {:validate? true :keys :kebab}))))))))
+      (testing "rows that don't match the schema are reported as :invalid-result"
+        (let [e (try (q/execute! conn left {:validate? true :overrides {o-total :string}}) nil
                      (catch clojure.lang.ExceptionInfo e e))]
           (is (= :invalid-result (:clooq/error (ex-data e))))
-          (is (re-find #"clooq.types builder" (ex-message e)))))
-      (testing "an INNER JOIN schema rejects NULLs a LEFT JOIN produces"
-        (is (thrown? clojure.lang.ExceptionInfo
-                     (cm/validate-result! (q/select [u-email o-total] (q/from users)
-                                                    (q/join orders (q/on-fk orders users)))
-                                          [{:users/email "bob@x.io" :orders/total nil}]
-                                          {}))))
-      (testing ":validate? is ignored for non-SELECT statements"
+          (is (= [0] (:rows (ex-data e))) "the offending row indexes")))
+      (testing "explain-result returns the problem as data"
+        (is (nil? (cm/explain-result left [{:users/email "a" :users/created_at (java.time.Instant/now)
+                                            :orders/total nil}] {})))
+        (is (= :invalid-result
+               (:clooq/error (cm/explain-result (q/select [u-email o-total] (q/from users)
+                                                          (q/join orders (q/on-fk orders users)))
+                                                [{:users/email "bob@x.io" :orders/total nil}]
+                                                {})))
+            "an INNER JOIN schema rejects NULLs a LEFT JOIN produces"))
+      (testing ":validate? is ignored for statements without rows"
         (is (= 1 (:next.jdbc/update-count
                   (q/execute-one! conn (q/update users (q/set {u-age 31}) (q/where (q/= u-id 1)))
                                   {:validate? true}))))))))

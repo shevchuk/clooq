@@ -7,7 +7,6 @@
             [malli.core :as m]
             [malli.error :as me]
             [next.jdbc :as jdbc]
-            [next.jdbc.result-set :as rs]
             [clooq.codegen :as codegen]
             [clooq.core :as q]
             [clooq.introspect :as introspect]
@@ -15,8 +14,7 @@
             [clooq.malli.generator :as cg]
             [clojure.test.check :as tc]
             [clojure.test.check.properties :as prop]
-            [clooq.schema :as s]
-            [clooq.types :as ct])
+            [clooq.schema :as s])
   (:import (java.time Instant LocalDate LocalDateTime LocalTime OffsetTime ZoneOffset)
            (java.time.temporal ChronoUnit)))
 
@@ -127,26 +125,23 @@
                 "ci"  "Mixed@Case.io"}
           {id :all_types/id} (q/execute-one! *ds* (q/insert-into t (update-keys vals col)
                                                                  (q/returning (col "id"))))
-          row (q/execute-one! *ds* (q/select t (q/from t) (q/where (q/= (col "id") id)))
-                              {:builder-fn ct/as-maps})]
+          row (q/execute-one! *ds* (q/select t (q/from t) (q/where (q/= (col "id") id))))]
       (testing "every value reads back as the same Clojure/java.time value"
         (is (= (-> (update-keys vals #(keyword "all_types" %)) (assoc :all_types/id id)
                    (normalize-bytes :all_types/b))
                (normalize-bytes row :all_types/b))))
-      (testing "rows read with clooq.types validate against clooq.malli row schemas"
+      (testing "decoded rows validate against clooq.malli row schemas"
         (is (nil? (me/humanize (m/explain (cm/row t) row)))))
       (testing "NULLs and empty arrays"
         (let [{id2 :all_types/id} (q/execute-one! *ds* (q/insert-into t {(col "ia") [] (col "js") nil}
                                                                       (q/returning (col "id"))))
               row2 (q/execute-one! *ds* (q/select [(col "ia") (col "js") (col "ta")] (q/from t)
-                                                  (q/where (q/= (col "id") id2)))
-                                   {:builder-fn ct/as-maps})]
+                                                  (q/where (q/= (col "id") id2))))]
           (is (= {:all_types/ia [] :all_types/js nil :all_types/ta nil} row2))))
-      (testing "json string literal and jsonb comparison"
-        (q/execute! *ds* (q/update t (q/set {(col "js") "{\"k\": \"v\"}"}) (q/where (q/= (col "id") id))))
-        (is (= {:all_types/js {:k "v"}}
-               (q/execute-one! *ds* (q/select [(col "js")] (q/from t) (q/where (q/= (col "id") id)))
-                               {:builder-fn ct/as-maps})))))))
+      (testing "json values are data: a map, and a string (a JSON string value)"
+        (q/execute! *ds* (q/update t (q/set {(col "js") {:k "v"} (col "jn") "hello"}) (q/where (q/= (col "id") id))))
+        (is (= {:all_types/js {:k "v"} :all_types/jn "hello"}
+               (q/execute-one! *ds* (q/select [(col "js") (col "jn")] (q/from t) (q/where (q/= (col "id") id))))))))))
 
 (defn- comparable [row]
   (update-vals row #(if (bytes? %) (vec %) %)))
@@ -165,8 +160,7 @@
                                         (q/execute-one! tx (q/insert-into t row (q/returning id-col)))
                                         back (q/execute-one! tx (q/select (mapv #(s/col t %) (map name (keys row)))
                                                                           (q/from t)
-                                                                          (q/where (q/= id-col id)))
-                                                             {:builder-fn ct/as-unqualified-maps})]
+                                                                          (q/where (q/= id-col id))))]
                                     (or (= (comparable row) (comparable back))
                                         (do (println "MISMATCH" (pr-str row) (pr-str back)) false))))
                                 rows))))]
@@ -190,7 +184,7 @@
           all      (table "all_types")
           u        #(s/col users %)
           i        #(s/col invoices %)
-          opts     {:builder-fn ct/as-maps :validate? true}]
+          opts     {:validate? true}]
       (jdbc/with-transaction [tx *ds* {:rollback-only true}]
         (let [ids (mapv :users/id (q/execute! tx (q/insert-into users [{(u "email") "r1@x.io" (u "age") 20}
                                                                        {(u "email") "r2@x.io"}
@@ -235,28 +229,71 @@
                                         opts)))))
           (testing "every type, generated data, unqualified keys"
             (is (<= 20 (count (q/execute! tx (q/select all (q/from all))
-                                         {:builder-fn ct/as-unqualified-maps :validate? true
-                                          :keys :unqualified})))))
-          (testing "kebab builders: an aliased column keeps its table, dashed aliases are labels with underscores"
+                                         {:validate? true :keys :unqualified})))))
+          (testing "kebab keys: an aliased column keeps its table, dashed aliases are labels with underscores"
             (let [q (q/select [(u "created_at") (q/as (u "email") :e-mail) (q/as (q/count (i "id")) :invoice-count)]
                               (q/from users)
                               (q/left-join invoices (q/on-fk invoices users))
                               (q/where (q/in (u "id") ids))
                               (q/group-by (u "created_at") (u "email")))]
               (is (= #{:users/created-at :users/e-mail :invoice-count}
-                     (set (keys (first (q/execute! tx q {:builder-fn (ct/builder rs/as-kebab-maps)
-                                                         :validate? true :keys :kebab}))))))
+                     (set (keys (first (q/execute! tx q {:validate? true :keys :kebab}))))))
               (is (= #{:created-at :e-mail :invoice-count}
-                     (set (keys (first (q/execute! tx q {:builder-fn (ct/builder rs/as-unqualified-kebab-maps)
-                                                         :validate? true :keys :unqualified-kebab}))))))))
+                     (set (keys (first (q/execute! tx q {:validate? true :keys :unqualified-kebab}))))))))
           (testing "unaliased expressions are keyed as PostgreSQL names them"
             (is (= #{:count :max :pg_advisory_xact_lock}
                    (set (keys (q/execute-one! tx (q/select [(q/count) (q/max (u "age")) (q/call :pg_advisory_xact_lock 7)]
                                                            (q/from users) (q/where (q/in (u "id") ids)))
-                                              (assoc opts :keys :unqualified :builder-fn ct/as-unqualified-maps)))))))
+                                              (assoc opts :keys :unqualified)))))))
           (testing "execute-one! with no row returns nil and validates"
             (is (nil? (q/execute-one! tx (q/select [(u "email")] (q/from users) (q/where (q/= (u "id") -1)))
                                       opts)))))))))
+
+(deftest postgres-prepared-queries
+  (when *ds*
+    (let [{:keys [tables]} (introspect/introspect *ds* {:schemas ["public" "billing"]})
+          table (fn [n] (s/table (first (filter #(= n (:name %)) tables))))
+          users (table "users")
+          all   (table "all_types")
+          u     #(s/col users %)
+          a     #(s/col all %)]
+      (jdbc/with-transaction [tx *ds* {:rollback-only true}]
+        (let [insert (q/prepare (q/insert-into users {(u "email") (q/param :email)
+                                                     (u "status") (q/param :status)
+                                                     (u "tags") (q/param :tags)
+                                                     (u "profile") (q/param :profile)}
+                                               (q/returning (u "id") (u "created_at"))))
+              by-status (q/prepare (q/select [(u "email") (u "tags") (u "profile")] (q/from users)
+                                             (q/where (q/= (u "status") (q/param :status))
+                                                      (q/>= (u "created_at") (q/param :since))
+                                                      (q/like (u "email") "p_@x.io"))
+                                             (q/order-by (u "email"))))]
+          (testing "one prepared INSERT, executed with enum, text[] and jsonb parameters"
+            (doseq [[i st] (map-indexed vector ["active" "blocked" "blocked"])]
+              (let [row (q/execute-one! tx insert {:params {:email (str "p" i "@x.io") :status st
+                                                            :tags ["a" (str i) nil] :profile {:i i}}})]
+                (is (int? (:users/id row)))
+                (is (instance? Instant (:users/created_at row))))))
+          (testing "one prepared SELECT with an enum and a timestamptz (Instant) parameter"
+            (is (= [{:users/email "p1@x.io" :users/tags ["a" "1" nil] :users/profile {:i 1}}
+                    {:users/email "p2@x.io" :users/tags ["a" "2" nil] :users/profile {:i 2}}]
+                   (q/execute! tx by-status {:params {:status "blocked" :since (Instant/parse "2000-01-01T00:00:00Z")}
+                                             :validate? true}))))
+          (testing "array parameters of other element types"
+            (let [ins (q/prepare (q/insert-into all {(a "ia") (q/param :ia) (a "ea") (q/param :ea)
+                                                     (a "tsa") (q/param :tsa) (a "da") (q/param :da)}
+                                                (q/returning (a "ia") (a "ea") (a "tsa") (a "da"))))
+                  inst (Instant/parse "2026-01-02T03:04:05.123456Z")]
+              (is (= {:all_types/ia [1 nil 3] :all_types/ea ["blocked"] :all_types/tsa [inst]
+                      :all_types/da [(LocalDate/of 2026 1 2)]}
+                     (q/execute-one! tx ins {:params {:ia [1 nil 3] :ea ["blocked"] :tsa [inst]
+                                                      :da [(LocalDate/of 2026 1 2)]}})))))
+          (testing "text with quotes and backslashes survives the array literal"
+            (let [row (q/execute-one! tx insert {:params {:email "q@x.io" :status "active"
+                                                          :tags ["a\"b" "c\\d" "{}," "NULL"] :profile nil}})
+                  back (q/execute-one! tx (q/select [(u "tags")] (q/from users)
+                                                    (q/where (q/= (u "id") (:users/id row)))))]
+              (is (= ["a\"b" "c\\d" "{}," "NULL"] (:users/tags back))))))))))
 
 (deftest postgres-generate-and-query
   (when *ds*

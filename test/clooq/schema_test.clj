@@ -1,5 +1,6 @@
 (ns clooq.schema-test
-  (:require [clojure.test :refer [deftest is testing are]]
+  (:require [clojure.string]
+            [clojure.test :refer [deftest is testing are]]
             [clooq.schema :as s]))
 
 (deftest normalize-type-names
@@ -117,8 +118,23 @@
   (is (= "numeric(5,0)" (s/sql-type {:db-type "numeric" :precision 5})))
   (is (= "int8" (s/sql-type (s/col users :id)))))
 
-(deftest printing
-  (is (= "#clooq/column[app.users.email varchar NOT NULL]" (pr-str (s/col users :email))))
-  (is (= "#clooq/column[app.users.id bigint NOT NULL PK]" (pr-str (s/col users :id))))
-  (is (= "#clooq/table[app.users 4 columns]" (pr-str users)))
-  (is (= "#clooq/table[u (users) 4 columns]" (pr-str (s/aliased users :u)))))
+(deftest plain-data
+  (testing "tables and columns print as the data they are, and read back equal"
+    (let [col (s/col users :email)]
+      (is (clojure.string/starts-with? (pr-str col) "#clooq.schema.Column{"))
+      (is (= col (read-string (pr-str col))))
+      (is (= users (read-string (pr-str users))))
+      (is (= (s/aliased users :u) (read-string (pr-str (s/aliased users :u))))))))
+
+(deftest snapshots
+  (let [data {:tables [{:name "users" :schema nil :columns [{:name "id" :type :bigint}]}
+                       {:name "invoices" :schema "billing" :columns [{:name "id" :type :integer}]}]}
+        f    (java.io.File/createTempFile "schema" ".edn")]
+    (spit f (pr-str data))
+    (testing "tables by qualified name"
+      (is (= #{"users" "billing.invoices"} (set (keys (s/tables data)))))
+      (is (= :bigint (:type (s/col ((s/tables data) "users") :id)))))
+    (testing "load-snapshot reads a file path, a File or a classpath resource"
+      (is (= (s/tables data) (s/load-snapshot (str f))))
+      (is (= (s/tables data) (s/load-snapshot f)))
+      (is (thrown? clojure.lang.ExceptionInfo (s/load-snapshot "no/such/schema.edn"))))))
