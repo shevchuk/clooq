@@ -3,7 +3,8 @@
             [clooq.core :as q]
             [clooq.schema :as s]
             [clooq.fixtures :refer [users orders u-id u-email u-age u-status
-                                    u-created-at o-user-id o-total]]))
+                                    u-created-at o-user-id o-total
+                                    tickets t-id t-code t-mood t-state]]))
 
 (defn- error-kind [thunk]
   (try (thunk) nil
@@ -129,6 +130,52 @@
   (throws-kind? :type-mismatch (q/update users (q/set {:age "old"})))
   (is (= ["DELETE FROM orders WHERE orders.total < ?" 0]
          (q/format (q/delete-from orders (q/where (q/< o-total 0)))))))
+
+(deftest enums
+  (testing "string literals are checked against the enum labels"
+    (throws-kind? :invalid-enum-value (q/= t-mood "angry"))
+    (throws-kind? :invalid-enum-value (q/= "angry" t-mood))
+    (throws-kind? :invalid-enum-value (q/in t-mood ["happy" "angry"]))
+    (throws-kind? :invalid-enum-value (q/insert-into tickets {t-code "a" t-mood "angry"}))
+    (throws-kind? :invalid-enum-value (q/set {t-mood "angry"}))
+    (throws-kind? :invalid-enum-value
+                  (q/format {:select [t-id] :from [tickets] :where [:= t-mood "angry"]})))
+  (testing "error lists the allowed values"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"allowed: happy, sad" (q/= t-mood "angry"))))
+  (testing "non-string, non-enum values are type errors"
+    (throws-kind? :type-mismatch (q/= t-mood 1)))
+  (testing "LIKE on an enum is rejected with a hint"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"LIKE is not defined for enum" (q/like t-mood "h%"))))
+  (testing "string literals are cast to the enum type"
+    (is (= ["SELECT tickets.id FROM tickets WHERE tickets.mood = CAST(? AS mood)" "happy"]
+           (q/format (q/select [t-id] (q/from tickets) (q/where (q/= t-mood "happy"))))))
+    (is (= ["SELECT tickets.id FROM tickets WHERE CAST(? AS mood) = tickets.mood" "happy"]
+           (q/format (q/select [t-id] (q/from tickets) (q/where (q/= "happy" t-mood)))))
+        "literal on the left")
+    (is (= ["SELECT tickets.id FROM tickets WHERE tickets.mood IN (CAST(? AS mood), CAST(? AS mood))" "happy" "sad"]
+           (q/format (q/select [t-id] (q/from tickets) (q/where (q/in t-mood ["happy" "sad"])))))))
+  (testing "schema-qualified enum types are cast with the driver's quoting"
+    (is (= ["SELECT tickets.id FROM tickets WHERE tickets.state <> CAST(? AS \"billing\".\"state\")" "paid"]
+           (q/format (q/select [t-id] (q/from tickets) (q/where (q/not= t-state "paid")))))))
+  (testing "INSERT and UPDATE values are cast, for column and keyword keys"
+    (is (= ["INSERT INTO tickets (code, mood) VALUES (?, CAST(? AS mood))" "a" "sad"]
+           (q/format (q/insert-into tickets {t-code "a" t-mood "sad"}))))
+    (is (= ["INSERT INTO tickets (code, mood) VALUES (?, CAST(? AS mood))" "a" "sad"]
+           (q/format (q/insert-into tickets {:code "a" :mood "sad"}))))
+    (is (= ["UPDATE tickets SET mood = CAST(? AS mood), state = NULL WHERE tickets.id = ?" "happy" 1]
+           (q/format (q/update tickets (q/set {t-mood "happy" t-state nil}) (q/where (q/= t-id 1)))))))
+  (testing "enum compared to enum column: no cast"
+    (is (= ["SELECT tickets.id FROM tickets WHERE tickets.mood = tickets.mood"]
+           (q/format (q/select [t-id] (q/from tickets) (q/where (q/= t-mood t-mood))))))))
+
+(deftest string-length
+  (throws-kind? :value-too-long (q/insert-into tickets {t-code "123456789" t-mood "sad"}))
+  (throws-kind? :value-too-long (q/set {t-code "123456789"}))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Value too long for tickets.code varchar\(8\): 9 characters"
+                        (q/set {t-code "123456789"})))
+  (is (map? (q/insert-into tickets {t-code "12345678" t-mood "sad"})) "exactly at the limit is fine")
+  (testing "comparisons with longer strings are allowed (they just don't match)"
+    (is (vector? (q/= t-code "123456789")))))
 
 (deftest dialect-options-pass-through
   (is (= ["SELECT \"users\".\"email\" FROM \"users\""]

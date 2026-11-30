@@ -98,6 +98,18 @@
          (str (name (:type x)) (when g (str " (" (name g) ")")))
          (if g (name g) "of unknown type"))))
 
+(defn- check-enum-value!
+  "If `col` is an enum column and `v` a string literal, `v` must be one of
+  its labels."
+  [col v]
+  (when (c/and (s/column? col) (c/= :enum (:type col)) (string? v)
+               (seq (:enum-values col))
+               (c/not (some #{v} (:enum-values col))))
+    (throw (ex-info (str "Invalid value " (pr-str v) " for enum column " (show col)
+                         "; allowed: " (clojure.string/join ", " (:enum-values col)))
+                    {:clooq/error :invalid-enum-value
+                     :column (show col) :value v :allowed (:enum-values col)}))))
+
 (defn- check-pair! [form a b]
   (let [ga (expr-group a)
         gb (expr-group b)]
@@ -106,7 +118,9 @@
                            (describe-operand a ga) ", but " (describe-operand b gb))
                       {:clooq/error :type-mismatch
                        :form (->honey form)
-                       :left-type ga :right-type gb})))))
+                       :left-type ga :right-type gb})))
+    (check-enum-value! a b)
+    (check-enum-value! b a)))
 
 (def ^:private comparison-ops #{:= :<> :!= :< :> :<= :>=})
 
@@ -133,7 +147,11 @@
             (check-pair! form a v)))
 
         (contains? #{:like :ilike :not-like :not-ilike} op)
-        (check-pair! form a "")
+        (if (c/and (s/column? a) (c/= :enum (:type a)))
+          (throw (ex-info (str "LIKE is not defined for enum column " (show a)
+                               "; compare with = / q/in, or cast it to text")
+                          {:clooq/error :type-mismatch :form (->honey form)}))
+          (check-pair! form a ""))
 
         (c/= :between op)
         (doseq [v (rest (rest form))] (check-pair! form a v))))))
@@ -149,7 +167,13 @@
         (throw (ex-info (str "Type mismatch assigning to " (show col) ": "
                              (describe-operand col cg) ", but value " (describe-operand v vg))
                         {:clooq/error :type-mismatch :column (show col)
-                         :left-type cg :right-type vg}))))))
+                         :left-type cg :right-type vg})))
+      (check-enum-value! col v)
+      (when (c/and (string? v) (:size col) (c/> (c/count v) (:size col)))
+        (throw (ex-info (str "Value too long for " (show col) " " (s/sql-type col)
+                             ": " (c/count v) " characters")
+                        {:clooq/error :value-too-long :column (show col)
+                         :size (:size col) :length (c/count v)}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Query validation
@@ -266,13 +290,63 @@
     (walk-expr! q #{}))
   q)
 
+;; ---------------------------------------------------------------------------
+;; Enum casts
+;;
+;; PostgreSQL rejects `enum_col = ?` / `INSERT ... VALUES (?)` when the
+;; parameter is sent as varchar (pgjdbc's default). String literals that
+;; meet an enum column are therefore rendered as CAST(? AS <enum type>).
+
+(defn- enum-cast [col v]
+  (if (c/and (s/column? col) (c/= :enum (:type col)) (string? v) (:db-type col))
+    [:cast v [:raw (:db-type col)]]
+    v))
+
+(declare cast-enums)
+
+(defn- cast-compare [form]
+  (if (c/and (vector? form) (keyword? (first form)))
+    (let [[op a b] form]
+      (cond
+        (contains? comparison-ops op)
+        (c/assoc form 1 (enum-cast b a) 2 (enum-cast a b))
+        (c/and (contains? #{:in :not-in} op) (vector? b) (c/not (keyword? (first b))))
+        (c/assoc form 2 (mapv #(enum-cast a %) b))
+        (c/= :between op)
+        (into [op a] (map #(enum-cast a %)) (drop 2 form))
+        :else form))
+    form))
+
+(defn- cast-assignments [m target]
+  (into {} (map (fn [[k v]]
+                  (let [col (try (resolve-target-column target k) (catch Exception _ nil))]
+                    [k (if col (enum-cast col v) (cast-enums v target))])))
+        m))
+
+(defn- cast-enums [x target]
+  (cond
+    (c/or (s/column? x) (s/table? x)) x
+    (map? x)
+    (let [t (c/or (target-table x) target)]
+      (into {} (map (fn [[k v]]
+                      [k (case k
+                           :set (cast-assignments v t)
+                           :values (if (c/and (sequential? v) (every? map? v))
+                                     (mapv #(cast-assignments % t) v)
+                                     (cast-enums v t))
+                           (cast-enums v t))]))
+            x))
+    (vector? x) (cast-compare (mapv #(cast-enums % target) x))
+    (seq? x) (doall (map #(cast-enums % target) x))
+    :else x))
+
 (defn format
   "Validate `q` and render it to [sql & params] via `honey.sql/format`.
   `opts` are passed to HoneySQL (e.g. {:dialect :ansi :quoted true})."
   ([q] (format q nil))
   ([q opts]
    (validate! q)
-   (hsql/format (->honey q) opts)))
+   (hsql/format (->honey (cast-enums q nil)) opts)))
 
 ;; ---------------------------------------------------------------------------
 ;; Query composition

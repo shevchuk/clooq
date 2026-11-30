@@ -27,6 +27,22 @@
     :foreign-keys [{:name "orders_user_fk" :columns ["user_id"]
                     :references {:schema nil :table "users" :columns ["id"]}}]}))
 
+(def tickets
+  (s/table
+   {:name "tickets"
+    :columns [{:name "id" :type :bigint :primary-key? true :auto-increment? true :has-default? true}
+              {:name "code" :type :varchar :db-type "varchar" :size 8}
+              {:name "mood" :type :enum :db-type "mood" :enum-values ["happy" "sad"]}
+              {:name "state" :type :enum :db-type "\"billing\".\"state\"" :enum-values ["open" "paid"]
+               :nullable? true}
+              {:name "amount" :type :decimal :db-type "numeric" :precision 10 :scale 2 :nullable? true}]
+    :primary-key ["id"]}))
+
+(def t-id (s/col tickets "id"))
+(def t-code (s/col tickets "code"))
+(def t-mood (s/col tickets "mood"))
+(def t-state (s/col tickets "state"))
+
 (def u-id (s/col users "id"))
 (def u-email (s/col users "email"))
 (def u-age (s/col users "age"))

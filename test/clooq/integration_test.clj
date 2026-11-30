@@ -53,6 +53,11 @@
     ;; H2 stores TEXT as CHARACTER VARYING
     (is (= {"id" :bigint "email" :varchar "age" :integer "status" :varchar "created_at" :timestamptz}
            (into {} (map (juxt :name :type)) (:columns users))))
+    (is (= 255 (:size (cols "email"))))
+    (is (nil? (:size (cols "age"))))
+    (is (= {:precision 10 :scale 2}
+           (select-keys (->> (:columns (by-name "orders")) (filter #(= "total" (:name %))) first)
+                        [:precision :scale])))
     (is (false? (:nullable? (cols "email"))))
     (is (true? (:nullable? (cols "age"))))
     (is (true? (:has-default? (cols "status"))))

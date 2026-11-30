@@ -7,10 +7,17 @@
   unresolved var — caught by the compiler and by clj-kondo."
   (:require [clojure.string :as str]))
 
-(defrecord Table [name schema alias columns primary-key foreign-keys])
+;; columns is a map name -> Column; column-order keeps declaration order.
+(defrecord Table [name schema alias columns column-order primary-key foreign-keys])
 
+;; size        - max length of :varchar/:char columns (nil = unbounded)
+;; precision   - total digits of :decimal columns (nil = unconstrained)
+;; scale       - fractional digits of :decimal columns
+;; enum-values - allowed labels of :enum columns (and of :array of enum)
+;; element-type - normalized element type of :array columns
 (defrecord Column [table schema table-alias name type db-type
-                   nullable? primary-key? has-default? auto-increment?])
+                   nullable? primary-key? has-default? auto-increment?
+                   size precision scale enum-values element-type])
 
 (defn table? [x] (instance? Table x))
 (defn column? [x] (instance? Column x))
@@ -28,7 +35,8 @@
    :uuid      #{:uuid}
    :json      #{:json :jsonb}
    :bytes     #{:bytes}
-   :array     #{:array}})
+   :array     #{:array}
+   :enum      #{:enum}})
 
 (def ^:private type->group
   (into {} (for [[g ts] type-groups, t ts] [t g])))
@@ -123,7 +131,9 @@
   Unknown (nil) groups are always compatible."
   [a b]
   (or (nil? a) (nil? b) (= a b)
-      (= #{a b} #{:date :timestamp})))
+      (= #{a b} #{:date :timestamp})
+      ;; PostgreSQL enums accept string literals (clooq casts them)
+      (= #{a b} #{:enum :text})))
 
 ;; ---------------------------------------------------------------------------
 ;; Constructors
@@ -139,7 +149,12 @@
     :nullable?       (boolean (:nullable? c))
     :primary-key?    (boolean (:primary-key? c))
     :has-default?    (boolean (:has-default? c))
-    :auto-increment? (boolean (:auto-increment? c))}))
+    :auto-increment? (boolean (:auto-increment? c))
+    :size            (:size c)
+    :precision       (:precision c)
+    :scale           (:scale c)
+    :enum-values     (some-> (:enum-values c) vec)
+    :element-type    (:element-type c)}))
 
 (defn table
   "Build a Table from introspected table data:
@@ -150,7 +165,8 @@
    {:name         name
     :schema       schema
     :alias        nil
-    :columns      (into (array-map) (map (fn [c] [(:name c) (->column t c)])) columns)
+    :columns      (into {} (map (fn [c] [(:name c) (->column t c)])) columns)
+    :column-order (mapv :name columns)
     :primary-key  (vec primary-key)
     :foreign-keys (vec foreign-keys)}))
 
@@ -174,7 +190,15 @@
 (defn columns
   "All columns of `table`, in declaration order, bound to its alias."
   [table]
-  (mapv #(assoc % :table-alias (:alias table)) (vals (:columns table))))
+  (let [cols (:columns table)]
+    (mapv #(assoc (get cols %) :table-alias (:alias table)) (:column-order table))))
+
+(defn sql-type
+  "Column type as written in SQL, e.g. varchar(255), numeric(10,2)."
+  [c]
+  (str (:db-type c)
+       (cond (:size c) (str "(" (:size c) ")")
+             (:precision c) (str "(" (:precision c) "," (or (:scale c) 0) ")"))))
 
 (defn aliased
   "Return `table` under `alias` (e.g. for self joins)."

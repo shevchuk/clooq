@@ -28,10 +28,14 @@
       tags TEXT[] NOT NULL DEFAULT '{}',
       profile JSONB,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+   "CREATE TYPE billing.state AS ENUM ('open', 'paid')"
    "CREATE TABLE billing.invoices (
       id SERIAL PRIMARY KEY,
       user_id BIGINT NOT NULL REFERENCES public.users(id),
+      number VARCHAR(16),
       amount NUMERIC(12,2) NOT NULL,
+      state billing.state NOT NULL DEFAULT 'open',
+      history user_status[],
       issued_on DATE NOT NULL DEFAULT current_date)"])
 
 (use-fixtures :once
@@ -52,9 +56,20 @@
     (let [{:keys [tables]} (introspect/introspect *ds* {:schemas ["public" "billing"]})
           by-name (into {} (map (juxt :name identity)) tables)
           types   (into {} (map (juxt :name :type)) (:columns (by-name "users")))]
-      (is (= {"id" :bigint "uid" :uuid "email" :text "age" :integer "status" :other
+      (is (= {"id" :bigint "uid" :uuid "email" :text "age" :integer "status" :enum
               "tags" :array "profile" :jsonb "created_at" :timestamptz}
              types))
+      (let [cols (into {} (map (juxt :name identity)) (:columns (by-name "users")))]
+        (is (= ["active" "blocked"] (:enum-values (cols "status"))))
+        (is (= :text (:element-type (cols "tags"))))
+        (is (nil? (:size (cols "email"))) "text has no size"))
+      (let [cols (into {} (map (juxt :name identity)) (:columns (by-name "invoices")))]
+        (is (= {:precision 12 :scale 2} (select-keys (cols "amount") [:precision :scale])))
+        (is (= 16 (:size (cols "number"))))
+        (is (= {:type :enum :enum-values ["open" "paid"] :db-type "\"billing\".\"state\""}
+               (select-keys (cols "state") [:type :enum-values :db-type])))
+        (is (= {:element-type :enum :enum-values ["active" "blocked"]}
+               (select-keys (cols "history") [:element-type :enum-values]))))
       (is (= "billing" (:schema (by-name "invoices"))))
       (is (= {:schema nil :table "users" :columns ["id"]}
              (-> (by-name "invoices") :foreign-keys first :references))
@@ -102,7 +117,21 @@
             (is (= 3 (count (q/execute! *ds* (q/select [i-amount] (q/from invoices)
                                                        (q/where (q/<= i-issued (java.time.LocalDate/now)))))))))
 
-          (testing "upsert"
+          (testing "enums: string values are cast, in this and in another schema"
+          (let [u-status (v 'pg.db.users 'status)
+                i-state  (v 'pg.db.billing.invoices 'state)
+                i-id     (v 'pg.db.billing.invoices 'id)]
+            (q/execute! *ds* (q/update users (q/set {u-status "blocked"}) (q/where (q/= u-id bob))))
+            (is (= [{:users/email "bob@x.io"}]
+                   (q/execute! *ds* (q/select [u-email] (q/from users) (q/where (q/= u-status "blocked"))))))
+            (is (= 2 (count (q/execute! *ds* (q/select [u-email] (q/from users)
+                                                       (q/where (q/in u-status ["active" "blocked"])))))))
+            (q/execute! *ds* (q/insert-into invoices {:user_id bob :amount 2M :state "paid"}))
+            (is (= 1 (count (q/execute! *ds* (q/select [i-id] (q/from invoices)
+                                                       (q/where (q/= i-state "paid")))))))
+            (is (thrown? clojure.lang.ExceptionInfo (q/= i-state "void")))))
+
+        (testing "upsert"
             (q/execute! *ds* (q/insert-into users {u-email "ann@x.io" u-age 32}
                                             (q/on-conflict u-email) (q/do-update-set u-age)))
             (is (= {:users/age 32}
