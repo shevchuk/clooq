@@ -245,6 +245,9 @@
                              (introspect/introspect *ds* {:schemas ["public" "billing"]})
                              {:ns-prefix 'pg.db :out-dir (str dir)})]
       (is (= 3 (count written)))
+      (testing "the drift check accepts freshly generated code (introspection is stable)"
+        (is (:ok? (codegen/check-schema (introspect/introspect *ds* {:schemas ["public" "billing"]})
+                                        {:ns-prefix 'pg.db :out-dir (str dir)}))))
       (load-file (str (io/file dir "pg/db/users.clj")))
       (load-file (str (io/file dir "pg/db/billing/invoices.clj")))
       (let [users    (v 'pg.db.users 'table)

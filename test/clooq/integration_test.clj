@@ -125,6 +125,63 @@
         (is (= 1 (count (:deleted result))))
         (is (not (.exists (io/file dir "gen/db/order_items.clj"))))))))
 
+(deftest drift-check
+  (let [dir   (tmp-dir)
+        snap  (str (io/file dir "schema.edn"))
+        opts  {:ns-prefix 'drift.db :out-dir (str dir) :snapshot snap}
+        check #(codegen/check-schema (introspect/introspect *ds*) opts)]
+    (testing "freshly generated code matches"
+      (codegen/generate-from-schema (introspect/introspect *ds*) opts)
+      (is (= {:ok? true :missing [] :changed [] :stale [] :snapshot nil} (check)))
+      (is (= "clooq: generated code matches the database" (codegen/check-report (check)))))
+
+    (testing "added, dropped and changed columns are named"
+      (jdbc/execute! *ds* ["ALTER TABLE users ADD COLUMN phone VARCHAR(20) NOT NULL DEFAULT ''"])
+      (jdbc/execute! *ds* ["ALTER TABLE users DROP COLUMN age"])
+      (jdbc/execute! *ds* ["ALTER TABLE orders ALTER COLUMN total SET DATA TYPE NUMERIC(12,2)"])
+      (let [r (check)]
+        (is (false? (:ok? r)))
+        (is (= #{"users" "orders"} (set (map :table (:changed r)))))
+        (let [changes (into {} (map (juxt :table :changes)) (:changed r))]
+          ;; (H2 names the type CHARACTER VARYING)
+          (is (some #(re-matches #"column added: users\.phone .*\(20\) NOT NULL DEFAULT" %) (changes "users")))
+          (is (some #{"column dropped: age"} (changes "users")))
+          (is (some #(and (str/starts-with? % "column changed: total")
+                          (str/includes? % "precision 10 -> 12"))
+                    (changes "orders"))))
+        (is (= :changed (:snapshot r)))
+        (is (str/includes? (codegen/check-report r) "column dropped: age"))))
+
+    (testing "new and dropped tables"
+      (jdbc/execute! *ds* ["CREATE TABLE coupons (code VARCHAR(10) PRIMARY KEY)"])
+      (jdbc/execute! *ds* ["DROP TABLE order_items"])
+      (let [r (check)]
+        (is (= ["coupons"] (map :table (:missing r))))
+        (is (= 1 (count (:stale r))))
+        (is (str/ends-with? (:file (first (:stale r))) "order_items.clj"))))
+
+    (testing "a hand-edited file is reported even when the table data is equal"
+      (codegen/generate-from-schema (introspect/introspect *ds*) opts)
+      (let [f (io/file dir "drift/db/users.clj")]
+        (spit f (str (slurp f) "\n(def extra 1)\n"))
+        (is (= [{:file (str f) :table "users" :changes ["generated code differs (regenerate it)"]}]
+               (:changed (check))))))
+
+    (testing "missing snapshot"
+      (codegen/generate-from-schema (introspect/introspect *ds*) opts)
+      (io/delete-file snap)
+      (is (= :missing (:snapshot (check))))
+      (is (nil? (:snapshot (codegen/check-schema (introspect/introspect *ds*) (dissoc opts :snapshot))))))
+
+    (testing "check! throws with :exit? false"
+      (codegen/generate-from-schema (introspect/introspect *ds*) opts)
+      (is (:ok? (codegen/check! (assoc opts :datasource *ds* :exit? false))))
+      (jdbc/execute! *ds* ["ALTER TABLE users ADD COLUMN nick TEXT"])
+      (let [e (try (with-out-str (codegen/check! (assoc opts :datasource *ds* :exit? false))) nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (= :schema-drift (:clooq/error (ex-data e))))
+        (is (str/includes? (ex-message e) "column added: users.nick"))))))
+
 (deftest codegen-naming
   (is (= "created-at" (codegen/kebab "created_at")))
   (is (= "user-id" (codegen/kebab "userId")))

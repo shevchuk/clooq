@@ -68,7 +68,7 @@ a bonus.
 - Adoption costs something: a codegen step, generated files, and discipline about regenerating. All output is plain HoneySQL, so backing out is cheap.
 
 **What would make it compelling** (see roadmap):
-1. A CI drift check that fails the build when the generated code no longer matches the database or migrations.
+1. ✅ A CI drift check that fails the build when the generated code no longer matches the database or migrations. See [Drift check](#drift-check-ci).
 2. Generation from migration files without a live database: apply them to a throwaway cluster, then introspect.
 3. ✅ Typed results: Malli schemas for rows and query results. See [clooq.malli.md](clooq.malli.md).
 4. clj-kondo hooks that move type checks from runtime into the editor.
@@ -135,6 +135,33 @@ Options:
 - `:snapshot "resources/schema.edn"`: also write the introspected schema as EDN, so schema changes show up in diffs.
 - `:clean? false`: keep files of dropped tables. By default, stale generated files are deleted.
 
+### Drift check (CI)
+
+```bash
+clojure -X:postgres:check \
+  :jdbc-url '"jdbc:postgresql://localhost/app?user=app&password=secret"' \
+  :ns-prefix myapp.db :out-dir '"src"' :snapshot '"resources/schema.edn"'
+```
+
+`clooq.codegen/check!` introspects the database the same way `generate!` does and
+compares the result with the generated files, without writing anything. When they
+differ it prints what changed and exits with status 1:
+
+```
+clooq: generated code does NOT match the database (regenerate it with clooq.codegen/generate!):
+  table without generated code: coupons (src/myapp/db/coupons.clj)
+  generated code of a table that is gone: src/myapp/db/order_items.clj
+  users (src/myapp/db/users.clj):
+    column added: users.phone varchar(20) NOT NULL DEFAULT
+    column dropped: age
+```
+
+Point it at a database built from your migrations (e.g. a throwaway one in CI) and
+it also catches migrations that were added without regenerating. From Clojure,
+`(codegen/check opts)` returns the result as data (`:ok?`, `:missing`, `:changed`,
+`:stale`, `:snapshot`), and `(codegen/check! (assoc opts :exit? false))` throws
+ex-info `:clooq/error :schema-drift` instead of exiting, which suits a test.
+
 Introspection uses plain JDBC `DatabaseMetaData`. The `public`/`main`/`dbo`
 schemas are rendered unqualified, other schemas become `myapp.db.<schema>.<table>`.
 
@@ -191,9 +218,9 @@ Done:
 - malli schemas for tables and query results, with outer-join nullability
 - PostgreSQL-safe test data generators
 - JDBC type mapping (`clooq.types`)
+- CI drift check (`clooq.codegen/check!`)
 
 Next:
-- [ ] CI drift check: fail the build when generated code no longer matches the database
 - [ ] FK-aware test data graphs
 - [ ] clj-kondo hooks / exported config for richer static checks
 - [ ] Window functions, CTE helpers, UNION in the DSL (they already work as raw HoneySQL data)

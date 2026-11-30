@@ -96,30 +96,143 @@
        (with-open [r (io/reader f)]
          (= header (first (line-seq r))))))
 
+(defn- ns-root ^java.io.File [out-dir ns-prefix]
+  (io/file out-dir (-> (str ns-prefix) (str/replace "-" "_") (str/replace "." "/"))))
+
+(defn- generated-files
+  "Files under the prefix's directory that clooq generated."
+  [out-dir ns-prefix]
+  (let [root (ns-root out-dir ns-prefix)]
+    (when (.isDirectory root)
+      (filterv generated-file? (file-seq root)))))
+
+(defn- require-prefix! [ns-prefix]
+  (when-not ns-prefix
+    (throw (ex-info ":ns-prefix is required" {:clooq/error :missing-option}))))
+
 (defn generate-from-schema
   "Write namespaces for `schema` (output of clooq.introspect/introspect).
   Options: :ns-prefix (required), :out-dir (default \"src\"),
   :clean? (default true — delete previously generated files for tables
   that no longer exist), :snapshot (path to also write the schema EDN)."
   [schema {:keys [ns-prefix out-dir clean? snapshot] :or {out-dir "src" clean? true}}]
-  (when-not ns-prefix
-    (throw (ex-info ":ns-prefix is required" {:clooq/error :missing-option})))
+  (require-prefix! ns-prefix)
   (let [written (vec (for [t (:tables schema)]
                        (let [ns-sym (table-ns ns-prefix t)
                              f      (ns->path out-dir ns-sym)]
                          (io/make-parents f)
                          (spit f (render-table ns-sym t))
                          (.getPath f))))
-        root    (io/file out-dir (-> (str ns-prefix) (str/replace "-" "_") (str/replace "." "/")))
         keep    (set written)
-        deleted (when (and clean? (.isDirectory root))
-                  (vec (for [^java.io.File f (file-seq root)
-                             :when (and (generated-file? f) (not (keep (.getPath f))))]
+        deleted (when clean?
+                  (vec (for [^java.io.File f (generated-files out-dir ns-prefix)
+                             :when (not (keep (.getPath f)))]
                          (do (.delete f) (.getPath f)))))]
     (when snapshot
       (io/make-parents (io/file snapshot))
       (spit snapshot (pprint-str schema)))
     {:written written :deleted (or deleted [])}))
+
+;; ---------------------------------------------------------------------------
+;; Drift check
+
+(defn- read-generated-table
+  "The table data inside a generated namespace file (the argument of
+  clooq.schema/table), or nil when the file can't be read that way."
+  [^java.io.File f]
+  (try
+    (with-open [r (java.io.PushbackReader. (io/reader f))]
+      (binding [*read-eval* false]
+        (loop []
+          (let [form (read {:eof ::eof} r)]
+            (cond
+              (= ::eof form) nil
+              (and (seq? form) (= 'def (first form)) (= 'table (second form)))
+              (let [[_ _ [_ data]] form] data)
+              :else (recur))))))
+    (catch Exception _ nil)))
+
+(defn- column-changes
+  "Human-readable differences between two versions of a table's data."
+  [old new]
+  (let [by-name   #(into {} (map (juxt :name identity)) (:columns %))
+        old-cols  (by-name old)
+        new-cols  (by-name new)]
+    (concat
+     (for [c (:columns new) :when (not (old-cols (:name c)))]
+       (str "column added: " (column-doc new c)))
+     (for [c (:columns old) :when (not (new-cols (:name c)))]
+       (str "column dropped: " (:name c)))
+     (for [c (:columns new)
+           :let [o (old-cols (:name c))]
+           :when (and o (not= o c))
+           :let [ks (sort (filter #(not= (get o %) (get c %)) (distinct (concat (keys o) (keys c)))))]]
+       (str "column changed: " (:name c) " ("
+            (str/join ", " (map #(str (name %) " " (pr-str (get o %)) " -> " (pr-str (get c %))) ks))
+            ")"))
+     (for [k [:primary-key :unique-keys :foreign-keys]
+           :when (not= (get old k) (get new k))]
+       (str (name k) " changed: " (pr-str (get old k)) " -> " (pr-str (get new k)))))))
+
+(defn- qualified-name [{:keys [schema name]}]
+  (if schema (str schema "." name) name))
+
+(defn check-schema
+  "Compare the namespaces `generate-from-schema` would write for `schema`
+  with the files on disk, without writing anything. Options as for
+  `generate-from-schema` (:ns-prefix, :out-dir, :snapshot).
+
+  Returns {:ok? bool
+           :missing [{:file :table}]             ; tables without a generated file
+           :changed [{:file :table :changes [..]}] ; file content differs
+           :stale   [{:file}]                    ; generated files of dropped tables
+           :snapshot nil | :missing | :changed}"
+  [schema {:keys [ns-prefix out-dir snapshot] :or {out-dir "src"}}]
+  (require-prefix! ns-prefix)
+  (let [expected (for [t (:tables schema)]
+                   (let [ns-sym (table-ns ns-prefix t)]
+                     {:file (ns->path out-dir ns-sym) :table t :source (render-table ns-sym t)}))
+        missing  (vec (for [{:keys [^java.io.File file table]} expected :when (not (.isFile file))]
+                        {:file (.getPath file) :table (qualified-name table)}))
+        changed  (vec (for [{:keys [^java.io.File file table source]} expected
+                            :when (and (.isFile file) (not= source (slurp file)))]
+                        (let [old     (read-generated-table file)
+                              changes (when old (seq (column-changes old (dissoc table :type))))]
+                          {:file    (.getPath file)
+                           :table   (qualified-name table)
+                           :changes (vec (or changes ["generated code differs (regenerate it)"]))})))
+        keep     (into #{} (map #(.getPath ^java.io.File (:file %))) expected)
+        stale    (vec (for [^java.io.File f (generated-files out-dir ns-prefix)
+                            :when (not (keep (.getPath f)))]
+                        {:file (.getPath f)}))
+        snap     (when snapshot
+                   (let [f (io/file snapshot)]
+                     (cond (not (.isFile f)) :missing
+                           (not= (pprint-str schema) (slurp f)) :changed)))]
+    {:ok?      (and (empty? missing) (empty? changed) (empty? stale) (nil? snap))
+     :missing  missing
+     :changed  changed
+     :stale    stale
+     :snapshot snap}))
+
+(defn check-report
+  "Text report of a `check-schema` result."
+  [{:keys [ok? missing changed stale snapshot]}]
+  (if ok?
+    "clooq: generated code matches the database"
+    (str/join
+     "\n"
+     (concat
+      ["clooq: generated code does NOT match the database (regenerate it with clooq.codegen/generate!):"]
+      (for [{:keys [file table]} missing] (str "  table without generated code: " table " (" file ")"))
+      (for [{:keys [file]} stale] (str "  generated code of a table that is gone: " file))
+      (mapcat (fn [{:keys [file table changes]}]
+                (cons (str "  " table " (" file "):") (map #(str "    " %) changes)))
+              changed)
+      (case snapshot
+        :missing ["  schema snapshot is missing"]
+        :changed ["  schema snapshot differs"]
+        nil)))))
 
 (defn- ->datasource [{:keys [datasource db jdbc-url user password]}]
   (cond
@@ -148,3 +261,27 @@
     (doseq [f (:written result)] (println "  +" f))
     (doseq [f (:deleted result)] (println "  -" f))
     result))
+
+(defn check
+  "Introspect a database and compare it with the generated code on disk
+  (see `check-schema`); writes nothing. Same options as `generate!`."
+  [opts]
+  (check-schema (introspect/introspect (->datasource opts) opts) opts))
+
+(defn check!
+  "Drift check for CI: fails when the generated code no longer matches the
+  database. Usable with -X, with the options of `generate!`:
+
+    clojure -X:postgres:check :jdbc-url '\"jdbc:postgresql://localhost/app\"' :ns-prefix myapp.db
+
+  Prints a report. On drift it exits the JVM with status 1, or with
+  `:exit? false` throws ex-info (:clooq/error :schema-drift) instead.
+  Returns the `check-schema` result when everything matches."
+  [{:keys [exit?] :or {exit? true} :as opts}]
+  (let [result (check opts)
+        report (check-report result)]
+    (println report)
+    (cond
+      (:ok? result) result
+      exit? (do (flush) (System/exit 1))
+      :else (throw (ex-info report (assoc result :clooq/error :schema-drift))))))

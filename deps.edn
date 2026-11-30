@@ -26,4 +26,9 @@
 
   ;; clojure -X:postgres:gen :jdbc-url '"jdbc:postgresql://localhost/app?user=app"' :ns-prefix myapp.db
   :gen {:exec-fn clooq.codegen/generate!
-        :exec-args {:out-dir "src"}}}}
+        :exec-args {:out-dir "src"}}
+
+  ;; CI drift check: exits 1 when the generated code no longer matches the database
+  ;; clojure -X:postgres:check :jdbc-url '"jdbc:postgresql://localhost/app?user=app"' :ns-prefix myapp.db
+  :check {:exec-fn clooq.codegen/check!
+          :exec-args {:out-dir "src"}}}}
