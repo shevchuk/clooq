@@ -70,7 +70,7 @@ a bonus.
 **What would make it compelling** (see roadmap):
 1. A CI drift check that fails the build when the generated code no longer matches the database or migrations.
 2. Generation from migration files without a live database: apply them to a throwaway cluster, then introspect.
-3. Typed results: generated Malli schemas for rows and query results.
+3. Typed results: generated Malli schemas for rows and query results. See [clooq.malli.md](clooq.malli.md).
 4. clj-kondo hooks that move type checks from runtime into the editor.
 
 The real test is to port a handful of queries in an existing codebase with a sizeable
