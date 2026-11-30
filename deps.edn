@@ -33,6 +33,10 @@
   :gen {:exec-fn clooq.codegen/generate!
         :exec-args {:out-dir "src"}}
 
+  ;; build the jar (version in build.clj): clojure -T:build jar
+  :build {:deps {io.github.clojure/tools.build {:git/tag "v0.10.14" :git/sha "1176afd"}}
+          :ns-default build}
+
   ;; regenerate code from resources/clooq/schema.edn, no database needed
   ;; clojure -X:codegen :ns-prefix myapp.db
   :codegen {:exec-fn clooq.codegen/generate-from-snapshot!

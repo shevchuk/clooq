@@ -12,6 +12,8 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 - encoding values on the way in and decoding them on the way out;
 - malli schemas for API payloads, query results and test data.
 
+> **Version 0.0.1**: early and unpublished; the API may still change.
+>
 > **Database support:** PostgreSQL only, for now. See [Database support](#database-support).
 
 ```clojure
@@ -564,6 +566,7 @@ clojure -M:test        # unit tests, H2 end-to-end tests, PostgreSQL tests
 clojure -M:test:perf   # performance tests
 clj-kondo --lint src test perf
 plantuml -tsvg docs/architecture.puml   # re-render the diagram
+clojure -T:build jar   # target/clooq-0.0.1.jar (the version lives in build.clj)
 pg-down
 ```
 
