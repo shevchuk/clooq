@@ -12,6 +12,10 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 - encoding values on the way in and decoding them on the way out;
 - malli schemas for API payloads, query results and test data.
 
+> **The idea:** want the thinking before the code? [docs/idea.md](docs/idea.md) explains the
+> problem clooq solves, how it works, and what it deliberately is not (in short: the database
+> schema becomes part of your Clojure code).
+>
 > **Version 0.0.1**: early and unpublished; the API may still change.
 >
 > **Database support:** PostgreSQL only, for now. See [Database support](#database-support).
@@ -20,19 +24,22 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 
 **Learn it, step by step**
 1. [A first look](#a-first-look): one query, read line by line.
-2. [Why not just HoneySQL?](#why-not-just-honeysql) and [Should you use it?](#should-you-use-it)
+2. [Why not just HoneySQL?](#why-not-just-honeysql), [Why clooq is not an ORM](#why-clooq-is-not-an-orm)
+   and [Should you use it?](#should-you-use-it)
 3. [Getting started](#getting-started): add the dependency and generate the code.
 4. [Tutorial: your first queries](#tutorial-your-first-queries): select, filter, aggregate,
    join, write, parameters, transactions, related rows, and what a mistake looks like.
 5. [SQL to clooq cookbook](#sql-to-clooq-cookbook): about 90 SQL statements next to their
    clooq equivalents.
+6. [Moving from HoneySQL to clooq](#moving-from-honeysql-to-clooq): convert an existing
+   project one query at a time, and what changes when you do.
 
 **Understand it**
-6. [How clooq works](#how-clooq-works), [Steps](#steps), [Two styles, one validator](#two-styles-one-validator),
+7. [How clooq works](#how-clooq-works), [Steps](#steps), [Two styles, one validator](#two-styles-one-validator),
    [Related rows](#related-rows-qwith), [Keys](#keys), [The database boundary](#the-database-boundary), [Malli](#malli)
-7. [Code generation and the snapshot](#code-generation-and-the-snapshot) and
+8. [Code generation and the snapshot](#code-generation-and-the-snapshot) and
    [How the check works](#how-the-check-works) (the CI drift check)
-8. [Design principles](#design-principles), [Performance](#performance),
+9. [Design principles](#design-principles), [Performance](#performance),
    [Compared with Korma](#compared-with-korma), [Namespaces](#namespaces),
    [Development](#development), [Status / roadmap](#status--roadmap)
 
@@ -64,7 +71,8 @@ Read it from the top:
   the compiler.
 - **`q/select`, `q/from`, `q/where` build data.** The result is a plain HoneySQL map.
   Nothing has touched the database yet, and you can print it, merge it with other
-  fragments, or hand it to HoneySQL.
+  fragments, or render it with `q/format`. (Render it with clooq, not `honey.sql/format`
+  directly: the schema values inside it need clooq's checks and encoding first.)
 - **`q/on-fk` writes the join condition** from the foreign key between the two tables.
 - **`q/param`** marks a named parameter, bound when the query runs.
 - **`q/execute!` does the rest:** it checks the query against the schema (types,
@@ -135,6 +143,71 @@ works, so you can move one query at a time.
 **When HoneySQL alone is enough:** small schemas that change rarely, owned by the
 same people who write the queries, with tests that run every query against a real
 database. There, schema drift is cheap to notice anyway.
+
+## Why clooq is not an ORM
+
+An ORM (object-relational mapper) turns database rows into objects and then manages those
+objects for you: it gives them identity, tracks their changes, loads their relations on
+access, saves whole object graphs, and usually hides the SQL behind an API. clooq does none
+of that. It is closer to jOOQ than to Hibernate: a generated model of your schema, and
+queries checked against it.
+
+| What an ORM typically does | What clooq does instead |
+|---|---|
+| Turns rows into entity objects with an identity | Rows are **plain Clojure maps**. They are values: two rows with the same contents are equal, and nothing remembers where they came from. |
+| Tracks changes and saves them for you | **Nothing is tracked.** Changing a map changes only the map. You write the statement: `(q/update users/table (q/set {...}) (q/where ...))`. |
+| Loads related objects lazily, when you touch them | **Nothing loads on access.** Without `q/with` a row has no related rows. With it, you get one extra query per relation, and you asked for it. |
+| Saves an object graph (a parent and its children) | **One statement writes to one table.** A parent and its children are separate statements in a transaction (example below). |
+| Needs entities declared by hand | **Nothing is declared.** Tables, columns and relations are read from the database. |
+| Hides SQL behind an object API | **SQL stays visible.** A query is a HoneySQL map, and `q/format` shows the SQL and parameters before anything runs. |
+| Keeps a session or unit of work, often global | **No session, no global state.** Any next.jdbc connectable works, including a transaction. |
+
+Saving a parent with its children, without an object graph:
+
+```clojure
+(jdbc/with-transaction [tx ds]
+  (let [user (q/execute-one! tx (q/insert-into users/table {users/email "fay@x.io" users/name "Fay"}
+                                               (q/returning users/id)))
+        id   (:users/id user)]
+    (q/execute! tx (q/insert-into orders/table [{orders/user-id id orders/total 10.00M}
+                                                {orders/user-id id orders/total 5.50M}]))))
+```
+
+Reading it back shows plain rows, with no hidden loading:
+
+```clojure
+(q/execute! ds (q/select [users/email orders/total] (q/from users/table)
+                         (q/join orders/table (q/on-fk orders/table users/table))
+                         (q/where (q/= users/id id)) (q/order-by orders/total)))
+;; => [{:users/email "fay@x.io" :orders/total 5.50M}
+;;     {:users/email "fay@x.io" :orders/total 10.00M}]
+```
+
+### What it shares with ORMs
+
+Two things come close to what ORMs do, so be clear about them:
+- **Mapping values.** clooq converts values between SQL and Clojure types by column type
+  (`timestamptz` ↔ `Instant`, `jsonb` ↔ Clojure data, enums, arrays). That is the *mapping*
+  half of "object-relational mapping", without objects. See
+  [The database boundary](#the-database-boundary).
+- **Knowing the relations.** It reads foreign keys and uses them for `q/on-fk` and
+  `q/with`, which nests related rows under their parents. You still ask for each of them in
+  the query, and the result is plain nested maps. See [Related rows](#related-rows-qwith).
+
+### Why this matters
+
+- **What you see is what runs.** There are no queries you didn't write, so no N+1 queries
+  appear by surprise.
+- **Nothing to get out of sync.** There is no session to flush, no detached or stale
+  object, and no cache between your code and the database.
+- **Results are data.** Rows print, compare, serialize and go straight into tests.
+- **You keep SQL's power.** Anything HoneySQL can render still works, so window functions,
+  CTEs and upserts are not limited by an object model.
+
+The cost is that you do the work an ORM would do for you: you write the `UPDATE`, you decide
+when to fetch related rows, and you order parent and child writes yourself. If you want that
+done automatically, an ORM may suit you better; clooq is for people who want SQL, with the
+schema checked.
 
 ## Should you use it?
 
@@ -285,9 +358,12 @@ You can also skip code generation and read the snapshot at runtime; see
 ### Adopting it gradually
 
 A clooq query is a HoneySQL map, so you don't have to convert everything at once.
-Pass an existing map to `q/execute!`: parts that use plain keywords work as before
-and aren't checked. Replace keywords with generated vars query by query, and those
+Pass an existing map to `q/execute!`: it runs, but plain keywords aren't checked, and the
+result values and keys can differ from next.jdbc's (see the migration section). Replace keywords with generated vars query by query, and those
 queries get the checks.
+
+[Moving from HoneySQL to clooq](#moving-from-honeysql-to-clooq) walks through it step by
+step, including what changes in the results.
 
 ## Tutorial: your first queries
 
@@ -765,8 +841,8 @@ compiler shows you every place that used a column that is gone; in CI the
 
 - **Looking for a specific query?** The [cookbook](#sql-to-clooq-cookbook).
 - **Want to know what each step does?** [How clooq works](#how-clooq-works) and [Steps](#steps).
-- **Already have HoneySQL queries?** [Two styles, one validator](#two-styles-one-validator),
-  and [adopting it gradually](#adopting-it-gradually).
+- **Already have HoneySQL queries?** [Moving from HoneySQL to clooq](#moving-from-honeysql-to-clooq),
+  and [Two styles, one validator](#two-styles-one-validator).
 - **API payloads, OpenAPI, test data?** [Malli](#malli).
 - **CI?** [How the check works](#how-the-check-works).
 
@@ -1819,6 +1895,283 @@ mix both. Know what is checked:
 - **JSON operators:** `->`, `->>` and `@>` have to go through `q/raw`: this HoneySQL version
   renders `[:->> a b]` as a function call, not as an operator.
 - **PostgreSQL only.** `RETURNING`, `ON CONFLICT`, casts and `ILIKE` are PostgreSQL syntax.
+
+## Moving from HoneySQL to clooq
+
+You don't have to rewrite anything at once. A clooq query is a HoneySQL map, and for the
+same query the SQL is the same, so you can move **one query at a time** and keep the rest
+as it is. Two things change as you go, and it helps to keep them apart:
+
+1. **How you name things:** keywords (`:user`, `:email`) become generated vars
+   (`user/table`, `user/email`). This is where the checks come from.
+2. **How you run them:** `honey.sql/format` plus `next.jdbc/execute!` becomes
+   `q/execute!`. This is where **the result values change** (see
+   [Step 4](#step-4-switch-execution-and-fix-the-callers)).
+
+The examples below use a small example project built on HoneySQL, next.jdbc and
+PostgreSQL, with a schema reduced to what the examples need:
+
+```sql
+CREATE TABLE "user" (
+  id         SERIAL PRIMARY KEY,
+  email      TEXT NOT NULL UNIQUE,
+  password   TEXT NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,   -- no time zone
+  token      TEXT NOT NULL DEFAULT encode(gen_random_bytes(32), 'base64'));
+
+CREATE TABLE device (
+  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  ext_device_id TEXT UNIQUE,
+  name          TEXT,
+  location      TEXT,
+  last_message  JSONB,
+  created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  user_id       INTEGER REFERENCES "user"(id));
+
+CREATE TABLE observation (
+  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  device_id         UUID NOT NULL REFERENCES device(id),
+  observations      JSONB NOT NULL,
+  event_type        TEXT NOT NULL,
+  payload_timestamp TIMESTAMP NOT NULL,
+  ingested_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);
+```
+
+The example project has a helper that every query goes through. That is typical, and it is
+the place where the switch happens:
+
+```clojure
+(def ^:private sql-params
+  {:builder-fn jdbc-rs/as-unqualified-kebab-maps
+   :return-keys true})
+
+(defn exec-one! [db query]
+  (jdbc/execute-one! db (honey/format query {:quoted true}) sql-params))
+```
+
+### What stays the same, and what doesn't
+
+| | Moving to clooq |
+|---|---|
+| The SQL | **Same.** A plain HoneySQL map gives the identical SQL through `q/format` and `honey.sql/format`. With vars, columns come out table-qualified (`"user"."email"`). |
+| Query shape | **Same.** Still a map: you can merge, print and test it. Maps built with `honey.sql.helpers` and plain keywords work as they are. |
+| HoneySQL format options | **Kept**, through `:format`: `{:format {:quoted true}}`. |
+| Result keys | **You choose** with `:keys`, so the same `:unqualified-kebab` is possible. |
+| Result value types | **Change**, see [Step 4](#step-4-switch-execution-and-fix-the-callers). |
+| Mistakes | Found when the query is built, not when it runs. |
+| `SELECT *` | Becomes the column list known at generation time. |
+| `ON CONFLICT ... DO UPDATE` | Check what you set: [Step 5](#step-5-things-that-change-meaning). |
+
+### Step 1: Generate the code. Nothing else changes
+
+Follow [Getting started](#getting-started): add the dependency, define the aliases,
+generate, and commit `resources/clooq/schema.edn` and the generated namespaces.
+Nothing uses them yet, so behaviour is unchanged.
+
+For the example project the generated namespaces are `myapp.db.user`, `myapp.db.device` and
+`myapp.db.observation`. A table called `user` is no problem as a namespace; it is a
+reserved word in the SQL, which [Step 5](#step-5-things-that-change-meaning) comes back to.
+
+```clojure
+(require '[clooq.core :as q]
+         '[clooq.schema :as s]
+         '[myapp.db.user :as user]
+         '[myapp.db.device :as device]
+         '[myapp.db.observation :as observation])
+```
+
+### Step 2: Put a second helper next to the old one
+
+Keep the old helper for queries you haven't converted. Add one for converted queries.
+The options of the old one map directly:
+
+| HoneySQL + next.jdbc | clooq |
+|---|---|
+| `{:builder-fn as-unqualified-kebab-maps}` | `{:keys :unqualified-kebab}` |
+| `{:builder-fn as-unqualified-maps}` | `{:keys :unqualified}` |
+| next.jdbc's default qualified keys | `{:keys :default}` (the default) |
+| `(honey/format query {:quoted true})` | `{:format {:quoted true}}` |
+| `{:return-keys true}` | not needed: `q/returning` returns the columns |
+
+```clojure
+(defn exec-one!   [db query] (jdbc/execute-one! db (honey/format query {:quoted true}) sql-params))  ; old, unchanged
+
+(defn q-exec-one! [db query] (q/execute-one! db query {:keys :unqualified-kebab :format {:quoted true}}))
+(defn q-exec!     [db query] (q/execute!     db query {:keys :unqualified-kebab :format {:quoted true}}))
+```
+
+Don't send unconverted maps through the new helper. They run, but their results change
+anyway, and without the checks (see [Step 4](#step-4-switch-execution-and-fix-the-callers)).
+Converted queries go to the new helper, the rest stay on the old one. When none are left,
+delete the old helper.
+
+### Step 3: Convert one query
+
+Each query has three forms. You can stop at any of them, and every one runs.
+
+```clojure
+;; 1. HoneySQL, as it is today
+(exec-one! db {:select [:id :email :token]
+               :from [:user]
+               :where [:= :email email]})
+
+;; 2. Half-converted: still a HoneySQL map, with generated vars instead of keywords
+(q-exec-one! db {:select [user/id user/email user/token]
+                 :from [user/table]
+                 :where [:= user/email email]})
+
+;; 3. The clooq functions
+(q-exec-one! db (q/select [user/id user/email user/token]
+                          (q/from user/table)
+                          (q/where (q/= user/email email))))
+```
+
+Form 2 is the quick one: it's a search and replace, and it already gives you the
+unresolved-var check, the scope check and the type checks on `[:= ...]` conditions. The
+generated SQL of form 2 and 3 is identical, and it returned the same rows as form 1.
+
+Cheat sheet:
+
+| HoneySQL | clooq |
+|---|---|
+| `:user` in `:from` | `user/table`, or `(q/from user/table)` |
+| `:email`, `:user.email` | `user/email` |
+| `[:user :u]` | `(s/aliased user/table :u)`, and `(s/of u user/email)` for its columns ([example](#joins)) |
+| `{:select [:*] ...}` | `(q/select user/table ...)`: all the table's columns |
+| `:returning [:*]` | `(q/returning user/table)` |
+| `{:name n :location l}` in `:set` or `:values` | `{device/name n device/location l}` |
+| `[:= :a b]`, `[:and ...]`, `[:in ...]` | `(q/= a b)`, `(q/and ...)`, `(q/in ...)`, or keep the vectors |
+| `[:lift (->jsonb m)]` | `m`: just the Clojure data |
+| `[:cast x :my_enum]` for enums, arrays | not needed |
+| `:order-by [[:ingested_at :desc]]` | `(q/order-by observation/ingested-at :desc)` |
+| `[:inline x]`, `[:raw s]`, functions | unchanged (`q/call`, `q/raw`) |
+
+A converted write from the example project (the `payload_timestamp` argument is a
+`LocalDateTime`, see Step 4):
+
+```clojure
+;; before
+(exec-one! db {:insert-into :observation
+               :values [{:device_id device-id
+                         :observations [:lift (->jsonb observations)]
+                         :event_type event-type
+                         :payload_timestamp payload-timestamp}]
+               :returning [:*]})
+
+;; after
+(q-exec-one! db (q/insert-into observation/table
+                               {observation/device-id device-id
+                                observation/observations observations
+                                observation/event-type event-type
+                                observation/payload-timestamp payload-timestamp}
+                               (q/returning observation/table)))
+```
+
+Which queries first? The ones that gain most: those with enums, arrays or `jsonb`,
+inserts and updates with many columns, and queries on tables that change often.
+
+### Step 4: Switch execution and fix the callers
+
+This is where code outside the query can break, because the **values change**. They are
+decoded by the column type (see [The database boundary](#the-database-boundary)):
+
+| Column | Before (next.jdbc) | clooq |
+|---|---|---|
+| `timestamp` (no time zone) | `java.sql.Timestamp` | `java.time.LocalDateTime` |
+| `timestamptz` | `java.sql.Timestamp` | `java.time.Instant` |
+| `jsonb` / `json` | `PGobject` | Clojure data, keyword keys |
+| arrays | `PgArray` | a vector |
+| `uuid`, integers, text | unchanged | unchanged |
+
+What to do about it:
+- **Delete the hand-written conversions** that this replaces: `PGobject` construction and
+  reading, `[:lift ...]` for json, helpers like `pg-json->map`, casts for enums and
+  arrays, and the `PGobject` imports. In a project that wrote these by hand, that can touch
+  several namespaces.
+- **Check the callers of changed types.** A response encoder or a date formatter that
+  expected `Timestamp` now receives `LocalDateTime` or `Instant`.
+- **Don't pass an `Instant` to a `timestamp` (no time zone) column.** clooq rejects it:
+  `Invalid value #object[java.time.Instant ...] for observation.payload_timestamp timestamp:
+  ["should be a local date time"]`. Pass a `LocalDateTime`, or change the column to
+  `timestamptz`.
+- **Pass real UUIDs, not strings,** to `uuid` columns. `(q/= device/id "not-a-uuid")` is
+  rejected with a type mismatch; use `(java.util.UUID/fromString s)`.
+
+### Step 5: Things that change meaning
+
+These are the cases where the converted query runs, but not exactly as before:
+
+1. **`ON CONFLICT ... DO UPDATE`.** `(q/do-update-set device/name)` writes the *new*
+   value (`SET "name" = EXCLUDED."name"`). A HoneySQL map such as
+   `:do-update-set {:name :device.name}` renders `SET "name" = "device"."name"`, which
+   keeps the stored value. That is a common trick to make `RETURNING` work on an
+   existing row. Upserting `"changed"` over a row named `"Dev 1"`, the map form
+   left `Dev 1`, and `q/do-update-set` made it `changed`. To keep the old behaviour, pass
+   the map as a fragment:
+
+   ```clojure
+   (q-exec-one! db (q/insert-into device/table {device/ext-device-id ext-id device/name ext-id}
+                                  (q/on-conflict device/ext-device-id)
+                                  {:do-update-set {:name :device.name}}
+                                  (q/returning device/table)))
+   ```
+
+2. **Reserved words as table names.** A table called `user` renders unquoted
+   (`SELECT user.id FROM user`), and PostgreSQL rejects it:
+   `syntax error at or near "."`. Pass the same option you pass to HoneySQL today:
+   `{:format {:quoted true}}`. Put it in the helper and you're done.
+3. **`SELECT *` becomes a column list.** `(q/select user/table ...)` selects the columns
+   that existed when you generated the code. After a migration that adds a column,
+   regenerate; the [drift check](#how-the-check-works) tells you when you forgot.
+4. **Don't render a clooq query with `honey.sql/format` directly.** It contains schema
+   values that clooq has to check and encode first. Use `q/format`, `q/render` or
+   `q/execute!`.
+5. **Plain-keyword maps through `q/execute!`.** It works, but nothing is checked, keys
+   follow the query text, and the values differ from both worlds: `jsonb` comes back as a
+   JSON *string* (not a `PGobject`, not data). That is why Step 2 keeps two helpers.
+6. **`honey.sql.helpers` and clooq vars don't mix.** A bare var is a map, so
+   `(h/select user/id user/email)` takes it for the query being built and produces a broken
+   map. Helpers with plain keywords are fine. For a query built with helpers, convert it to
+   the clooq functions (form 3 in Step 3), which also accept HoneySQL fragments:
+   `(q/query helper-built-map (q/where (q/= user/email email)))`.
+7. **Update and delete without `RETURNING`** still return next.jdbc's
+   `{:next.jdbc/update-count n}`, as before.
+
+### Step 6: Lock it in
+
+When the last query is converted:
+- delete the old helper, and the requires it needed (`honey.sql`, `PGobject`, any
+  `next.jdbc.date-time` setup you only had for these conversions);
+- add the [drift check](#how-the-check-works) to CI, against a database built from your
+  migrations;
+- regenerate after every migration. A column that is gone becomes an unresolved var in
+  the code that used it.
+
+### What can stay as HoneySQL
+
+Anything clooq has no function for stays a HoneySQL map, with generated vars inside
+(`UNION`, window functions, `DISTINCT ON`, `FOR UPDATE`, `UPDATE ... FROM`,
+`INSERT ... SELECT`; see [Where the DSL ends](#where-the-dsl-ends)). Those queries still
+get the name, scope and comparison checks wherever they use vars, and run through the same
+helper. Only the parts written as plain keywords or `q/raw` are unchecked.
+
+### Going back
+
+Every converted query is independent. To undo one, restore its map and send it through
+the old helper again. Nothing else depends on it: the generated code and the snapshot are
+extra files, and clooq never changes your schema.
+
+### Checklist
+
+- [ ] Code and snapshot generated and committed; drift check passing locally
+- [ ] Helper(s) with `:keys` and `:format` options chosen to match the old ones
+- [ ] One query converted, results compared with the old query
+- [ ] Callers checked for `Timestamp` → `LocalDateTime`/`Instant`, `PGobject` → data,
+      `PgArray` → vector
+- [ ] Hand-written json, enum and array conversions for converted queries deleted
+- [ ] Every `ON CONFLICT ... DO UPDATE` reviewed (EXCLUDED or not)
+- [ ] Reserved-word table names covered by `{:format {:quoted true}}`
+- [ ] Drift check in CI; regeneration part of your migration workflow
 
 ## How clooq works
 
