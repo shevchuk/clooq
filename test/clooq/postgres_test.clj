@@ -11,6 +11,9 @@
             [clooq.core :as q]
             [clooq.introspect :as introspect]
             [clooq.malli :as cm]
+            [clooq.malli.generator :as cg]
+            [clojure.test.check :as tc]
+            [clojure.test.check.properties :as prop]
             [clooq.schema :as s]
             [clooq.types :as ct])
   (:import (java.time Instant LocalDate LocalDateTime LocalTime OffsetTime ZoneOffset)
@@ -83,6 +86,9 @@
         (is (= {:element-type :enum :enum-values ["active" "blocked"]}
                (select-keys (cols "history") [:element-type :enum-values]))))
       (is (= "billing" (:schema (by-name "invoices"))))
+      (is (= [["email"] ["id"]] (:unique-keys (by-name "users"))) "UNIQUE email + primary key")
+      (is (= [["id"] ["email"]] (:unique-keys (s/table (by-name "users"))))
+          "Table puts the primary key first")
       (is (= {:schema nil :table "users" :columns ["id"]}
              (-> (by-name "invoices") :foreign-keys first :references))
           "FK into the default schema is normalized to nil"))))
@@ -138,6 +144,39 @@
         (is (= {:all_types/js {:k "v"}}
                (q/execute-one! *ds* (q/select [(col "js")] (q/from t) (q/where (q/= (col "id") id)))
                                {:builder-fn ct/as-maps})))))))
+
+(defn- comparable [row]
+  (update-vals row #(if (bytes? %) (vec %) %)))
+
+(deftest postgres-accepts-generated-rows
+  (when *ds*
+    (testing "property: generated rows of every type insert and read back unchanged"
+      (let [t      (all-types-table)
+            id-col (s/col t "id")
+            result (tc/quick-check
+                    40
+                    (prop/for-all [rows (cg/rows-generator t {:num 5 :optional :all})]
+                      (jdbc/with-transaction [tx *ds* {:rollback-only true}]
+                        (every? (fn [row]
+                                  (let [{id :all_types/id}
+                                        (q/execute-one! tx (q/insert-into t row (q/returning id-col)))
+                                        back (q/execute-one! tx (q/select (mapv #(s/col t %) (map name (keys row)))
+                                                                          (q/from t)
+                                                                          (q/where (q/= id-col id)))
+                                                             {:builder-fn ct/as-unqualified-maps})]
+                                    (or (= (comparable row) (comparable back))
+                                        (do (println "MISMATCH" (pr-str row) (pr-str back)) false))))
+                                rows))))]
+        (is (:pass? result) (pr-str (select-keys result [:shrunk :result-data])))
+        (is (= 40 (:num-tests result)))))
+
+    (testing "200 generated users go in with one INSERT: UNIQUE email, enum, array, jsonb"
+      (let [users (->> (introspect/introspect *ds* {:include "users"}) :tables first s/table)
+            rows  (cg/sample-rows users 200 {:optional :all :seed 1})]
+        (is (< 150 (count rows)))
+        (jdbc/with-transaction [tx *ds* {:rollback-only true}]
+          (is (= (count rows)
+                 (:next.jdbc/update-count (q/execute-one! tx (q/insert-into users rows))))))))))
 
 (deftest postgres-generate-and-query
   (when *ds*

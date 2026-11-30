@@ -63,6 +63,8 @@
     (is (true? (:has-default? (cols "status"))))
     (is (true? (:auto-increment? (cols "id"))))
     (is (= ["order_id" "line_no"] (:primary-key (by-name "order_items"))))
+    (is (some #{["email"]} (:unique-keys users)) "UNIQUE email")
+    (is (some #{["order_id" "line_no"]} (:unique-keys (by-name "order_items"))) "composite PK")
     (is (= [{:columns ["user_id"] :references {:schema nil :table "users" :columns ["id"]}}]
            (map #(dissoc % :name) (:foreign-keys (by-name "orders")))))))
 

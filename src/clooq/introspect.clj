@@ -156,6 +156,19 @@
        (sort-by :name)
        vec))
 
+(defn- read-unique-keys
+  "Column vectors of unique indexes (including the primary key), skipping
+  expression/partial-index entries without column names."
+  [^DatabaseMetaData md catalog schem tname]
+  (->> (rs->maps (.getIndexInfo md catalog schem tname true true))
+       (filter #(and (= tname (:table_name %)) (:index_name %) (:column_name %)
+                     (not (true? (:non_unique %)))))
+       (group-by :index_name)
+       (map (fn [[_ cols]] (mapv :column_name (sort-by #(long (:ordinal_position %)) cols))))
+       distinct
+       (sort-by (juxt count #(str/join "," %)))
+       vec))
+
 (defn introspect
   "Introspect `connectable` (anything next.jdbc can get a connection from).
 
@@ -193,6 +206,9 @@
                        :type         (if (= "VIEW" (:table_type t)) :view :table)
                        :columns      (read-columns md catalog schem tname (set pk) enums)
                        :primary-key  pk
+                       :unique-keys  (if (= "VIEW" (:table_type t))
+                                       []
+                                       (read-unique-keys md catalog schem tname))
                        :foreign-keys (read-foreign-keys md catalog schem tname norm-schema)})))
              (sort-by (juxt #(or (:schema %) "") :name))
              vec)}))))

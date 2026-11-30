@@ -8,7 +8,7 @@
   (:require [clojure.string :as str]))
 
 ;; columns is a map name -> Column; column-order keeps declaration order.
-(defrecord Table [name schema alias columns column-order primary-key foreign-keys])
+(defrecord Table [name schema alias columns column-order primary-key unique-keys foreign-keys])
 
 ;; size        - max length of :varchar/:char columns (nil = unbounded)
 ;; precision   - total digits of :decimal columns (nil = unconstrained)
@@ -161,7 +161,7 @@
   "Build a Table from introspected table data:
   {:name \"users\" :schema nil :columns [{:name \"id\" :type :bigint ...}]
    :primary-key [\"id\"] :foreign-keys [...]}"
-  [{:keys [name schema columns primary-key foreign-keys] :as t}]
+  [{:keys [name schema columns primary-key unique-keys foreign-keys] :as t}]
   (map->Table
    {:name         name
     :schema       schema
@@ -169,6 +169,9 @@
     :columns      (into {} (map (fn [c] [(:name c) (->column t c)])) columns)
     :column-order (mapv :name columns)
     :primary-key  (vec primary-key)
+    ;; every unique column set, primary key included
+    :unique-keys  (vec (distinct (cond->> (map vec unique-keys)
+                                   (seq primary-key) (cons (vec primary-key)))))
     :foreign-keys (vec foreign-keys)}))
 
 (defn qualifier

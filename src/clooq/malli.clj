@@ -146,7 +146,9 @@
 ;; ---------------------------------------------------------------------------
 ;; Table -> map schemas
 
-(defn- key-fn [keys-opt]
+(defn key-fn
+  "Map-key function for a :keys option (:qualified, :unqualified or a fn)."
+  [keys-opt]
   (cond
     (fn? keys-opt) keys-opt
     (= :qualified keys-opt) (fn [col] (keyword (:table col) (:name col)))
@@ -158,7 +160,9 @@
 (defn- col-name [x]
   (if (s/column? x) (:name x) (name x)))
 
-(defn- selected-columns [table {:keys [only exclude]}]
+(defn selected-columns
+  "Columns of `table` after the :only / :exclude options."
+  [table {:keys [only exclude]}]
   (let [only    (some->> only (map col-name) set)
         exclude (into #{} (map col-name) exclude)]
     (doseq [n (concat only exclude)]
