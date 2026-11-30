@@ -94,6 +94,71 @@ works, so you can move one query at a time.
 same people who write the queries, with tests that run every query against a real
 database. There, schema drift is cheap to notice anyway.
 
+## How the check works
+
+clooq checks a **real database**, not your migration scripts. It connects with
+JDBC, reads the structure the database reports (plus enum labels on PostgreSQL),
+and compares three things that must agree:
+
+```
+live database  ──introspect──>  resources/clooq/schema.edn  ──generate──>  src/myapp/db/*.clj
+                                (the snapshot, in git)                     (generated vars, in git)
+```
+
+Your code refers to the generated vars. When a column disappears from the
+database, regenerating removes its var, and every use of it becomes an unresolved
+var for the compiler and clj-kondo.
+
+`clooq.codegen/check!` compares the live database with the snapshot and the
+generated code, writes nothing, and exits with status 1 on any difference:
+
+```
+clooq: generated code does NOT match the database (regenerate it with clooq.codegen/generate!):
+  table without generated code: coupons (src/myapp/db/coupons.clj)
+  generated code of a table that is gone: src/myapp/db/order_items.clj
+  users (src/myapp/db/users.clj):
+    column added: users.phone varchar(20) NOT NULL DEFAULT
+    column dropped: age
+  schema snapshot differs
+```
+
+It compares:
+- **Tables:** present, missing or gone.
+- **Columns:** name, type, size/precision, nullability, default, enum labels,
+  array element type.
+- **Keys:** primary, unique and foreign keys.
+- **Generated files:** files that were edited by hand.
+
+**What you check depends on which database you point it at:**
+
+| Database | A passing check means |
+|---|---|
+| A fresh one, built from your migrations (CI) | The migrations in the repo and the code agree. **Use this one in CI.** |
+| Your local dev database | Your code matches your database, including changes not in the migrations |
+| Staging / production (read-only user) | The code matches what's deployed, so manual hotfixes and unapplied migrations show up |
+
+To check migrations, apply them to an empty database and run the check:
+
+```bash
+createdb app_ci
+your-migration-tool migrate --url postgresql://localhost/app_ci   # Flyway, Liquibase, migratus, ragtime, ...
+clojure -X:postgres:check :jdbc-url '"jdbc:postgresql://localhost/app_ci"' :ns-prefix myapp.db
+```
+
+The database applies the migrations itself, so any migration tool and any DDL
+works. The cost: generating and checking need a running database. Regenerating
+from the snapshot (`clojure -X:codegen`) doesn't.
+
+**Not covered:**
+- Queries written with plain keywords (`:users.email`) and SQL inside `q/raw`.
+- Check constraints, triggers, view definitions and permissions.
+- Changes in meaning when the type stays the same (e.g. a column that now holds
+  cents instead of euros).
+
+From Clojure: `(codegen/check opts)` returns the result as data.
+`(codegen/check! (assoc opts :exit? false))` throws instead of exiting, which
+suits a test.
+
 ## Design principles
 
 These are the rules the code follows. When they conflict with convenience,
@@ -346,29 +411,7 @@ Generated namespaces are plain `def`s of the same data. Introspection uses JDBC
 `DatabaseMetaData`, plus `pg_enum` on PostgreSQL. The `public`/`main`/`dbo`
 schemas are rendered unqualified, other schemas become `myapp.db.<schema>.<table>`.
 
-### Drift check (CI)
-
-```bash
-clojure -X:postgres:check :jdbc-url '"jdbc:postgresql://localhost/app?user=app"' :ns-prefix myapp.db
-```
-
-`clooq.codegen/check!` introspects the database, compares it with the snapshot and
-the generated code, and exits with status 1 on drift:
-
-```
-clooq: generated code does NOT match the database (regenerate it with clooq.codegen/generate!):
-  table without generated code: coupons (src/myapp/db/coupons.clj)
-  generated code of a table that is gone: src/myapp/db/order_items.clj
-  users (src/myapp/db/users.clj):
-    column added: users.phone varchar(20) NOT NULL DEFAULT
-    column dropped: age
-  schema snapshot differs
-```
-
-`(codegen/check opts)` returns the same result as data. `(codegen/check! (assoc
-opts :exit? false))` throws instead of exiting, which suits a test. Point the check
-at a database built from your migrations, and it also catches migrations that were
-added without regenerating.
+The drift check is described in [How the check works](#how-the-check-works).
 
 ## Malli
 
@@ -503,7 +546,7 @@ Next:
 - [ ] FK-aware test data graphs
 - [ ] Many-to-many shortcut for `q/with` (through a join table in one step)
 - [ ] Per-parent limits in `q/with` (top N related rows per parent, via a window function)
-- [ ] Generation from migration files without a live database
+- [ ] Check migrations without managing a database: start a throwaway PostgreSQL automatically, apply the migrations, run the check
 - [ ] clj-kondo hooks / exported config for richer static checks
 - [ ] Window functions, CTE helpers, UNION in the DSL (they already work as raw HoneySQL data)
 - [ ] reitit/OpenAPI example
