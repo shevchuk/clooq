@@ -42,6 +42,41 @@ or a column, and clooq checks queries against the schema before they reach the d
 | Multi-row INSERT with differing keys silently writes NULL over defaults | Missing values become `DEFAULT` |
 | Join conditions written by hand | `q/on-fk` builds them from the foreign keys |
 
+## Should you use it?
+
+clooq doesn't make SQL easier to write. HoneySQL already does that. What clooq changes
+is **when you find out that your code and your database disagree**. The most
+valuable part is static: columns are vars. After you regenerate, typos and dropped
+columns show up in the editor, and "find references" on `users/email` is exact,
+unlike grepping for `:users.email` / `:email` / `"email"`. The type checks are
+a bonus.
+
+**Good fit:**
+- Large or shared schemas (100+ tables, migrations written by other people or services) where schema drift is a recurring problem.
+- Database refactorings. Renaming a column becomes a linter-guided job, not grep and hope.
+- Teams coming from jOOQ who miss this workflow.
+- Code where the SQL paths have thin test coverage.
+
+**Poor fit:**
+- Small apps with a dozen tables and good integration tests. Those tests already hit the DB, so clooq's errors would arrive only slightly earlier.
+- Teams that prefer SQL in `.sql` files (HugSQL style).
+- Teams that don't want generated code in the repo or a database at build time.
+
+**Honest limitations:**
+- Type checks run when a query is *constructed*. That's before execution, but it's still runtime, not compile time. Only the unresolved-var check is truly static, so "jOOQ-level type safety" would be an overstatement.
+- Any test that executes a query catches type errors too. The type checks matter most where coverage is thin.
+- Adoption costs something: a codegen step, generated files, and discipline about regenerating. All output is plain HoneySQL, so backing out is cheap.
+
+**What would make it compelling** (see roadmap):
+1. A CI drift check that fails the build when the generated code no longer matches the database or migrations.
+2. Generation from migration files without a live database: apply them to a throwaway cluster, then introspect.
+3. Typed results: generated Malli schemas for rows and query results.
+4. clj-kondo hooks that move type checks from runtime into the editor.
+
+The real test is to port a handful of queries in an existing codebase with a sizeable
+PostgreSQL schema. Then see whether "unresolved var on schema change" and exact column
+references pay for the codegen friction.
+
 ## Two styles, one validator
 
 The DSL in `clooq.core` builds ordinary HoneySQL maps. Plain HoneySQL data with
