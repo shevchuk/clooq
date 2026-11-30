@@ -1,0 +1,127 @@
+# clooq
+
+jOOQ-style, schema-aware SQL for Clojure, built on
+[HoneySQL](https://github.com/seancorfield/honeysql) and
+[next.jdbc](https://github.com/seancorfield/next-jdbc).
+
+clooq doesn't replace HoneySQL. It adds the part jOOQ is known for: **your database
+schema becomes code**. You generate one namespace per table from a live database.
+You can then use the generated tables and columns anywhere HoneySQL accepts a table
+or a column, and clooq checks queries against the schema before they reach the database.
+
+```clojure
+(require '[clooq.core :as q]
+         '[myapp.db.users :as users]
+         '[myapp.db.orders :as orders])
+
+(q/format
+ (q/select [users/id users/email orders/total]
+           (q/from users/table)
+           (q/left-join orders/table (q/on-fk orders/table users/table))
+           (q/where (q/> users/age 18)
+                    (q/= users/status "active"))
+           (q/order-by users/created-at :desc)
+           (q/limit 20)))
+;; => ["SELECT users.id, users.email, orders.total FROM users
+;;      LEFT JOIN orders ON orders.user_id = users.id
+;;      WHERE (users.age > ?) AND (users.status = ?)
+;;      ORDER BY users.created_at DESC LIMIT ?" 18 "active" 20]
+
+(q/execute! ds *1)   ; via next.jdbc => [{:users/id 1 :users/email "..." :orders/total 10.5M} ...]
+```
+
+## Why
+
+| Problem | clooq |
+|---|---|
+| Table and column names typed by hand as keywords | Generated vars. A typo or a dropped column is an *unresolved var*, so the compiler and clj-kondo catch it |
+| `[:= :users.id "42"]` fails only at runtime in the DB | `Type mismatch in [:= :users.id "42"]: users.id is bigint (numeric), but "42" is text`, raised where you build the query |
+| `[:= :age nil]` | Error with a hint to use `q/is-null` |
+| A column from a table that isn't in FROM/JOIN | `Column orders.total is used, but orders is not in FROM/JOIN` |
+| INSERT without a NOT NULL column, NULL into NOT NULL, unknown column | Validation error before the query runs |
+| Multi-row INSERT with differing keys silently writes NULL over defaults | Missing values become `DEFAULT` |
+| Join conditions written by hand | `q/on-fk` builds them from the foreign keys |
+
+## Two styles, one validator
+
+The DSL in `clooq.core` builds ordinary HoneySQL maps. Plain HoneySQL data with
+schema objects in it works the same way:
+
+```clojure
+(q/format {:select [users/email] :from [users/table] :where [:= users/id 1]})
+;; => ["SELECT users.email FROM users WHERE users.id = ?" 1]
+```
+
+Operator helpers (`q/=`, `q/in`, `q/like`, …) check types when you call them.
+`q/format` / `q/validate!` check the whole query: types, scope (including
+correlated subqueries), and INSERT/UPDATE assignments.
+
+Composition works by merging fragments. `nil` fragments and `nil` conditions are dropped:
+
+```clojure
+(defn search [{:keys [min-age email-like]}]
+  (q/query base-query
+           (q/where (when min-age (q/>= users/age min-age))
+                    (when email-like (q/like users/email email-like)))
+           (q/limit 10)))
+```
+
+Aliases and self joins:
+
+```clojure
+(let [e (clooq.schema/aliased users/table :e)
+      m (clooq.schema/aliased users/table :m)]
+  (q/select [(clooq.schema/of e users/email) (q/as (clooq.schema/of m users/email) :manager)]
+            (q/from e)
+            (q/join m (q/on-fk e m))))
+;; SELECT e.email, m.email AS manager FROM users AS e INNER JOIN users AS m ON e.manager_id = m.id
+```
+
+DML:
+
+```clojure
+(q/insert-into users/table {users/email "a@b.c" users/age 30}
+               (q/on-conflict users/email) (q/do-nothing))
+(q/update users/table (q/set {users/status "blocked"}) (q/where (q/= users/id 7)))
+(q/delete-from orders/table (q/where (q/< orders/total 0)))
+```
+
+## Code generation
+
+```bash
+clojure -X:postgres:gen \
+  :jdbc-url '"jdbc:postgresql://localhost/app?user=app&password=secret"' \
+  :ns-prefix myapp.db :out-dir '"src"'
+```
+
+Options:
+- `:schemas`: which schemas to read.
+- `:include` / `:exclude`: table-name regexes.
+- `:snapshot "resources/schema.edn"`: also write the introspected schema as EDN, so schema changes show up in diffs.
+- `:clean? false`: keep files of dropped tables. By default, stale generated files are deleted.
+
+Introspection uses plain JDBC `DatabaseMetaData`. The `public`/`main`/`dbo`
+schemas are rendered unqualified, other schemas become `myapp.db.<schema>.<table>`.
+
+## Development
+
+```bash
+clojure -M:test   # unit tests + end-to-end tests on H2 (PostgreSQL mode)
+```
+
+## Status / roadmap
+
+MVP. Done:
+- introspection and codegen
+- SELECT / JOIN / WHERE / GROUP BY / HAVING / ORDER BY / LIMIT
+- INSERT / UPDATE / DELETE / ON CONFLICT
+- subqueries
+- FK joins
+- type, NULL and scope validation
+
+Next:
+- [ ] Test against a real PostgreSQL (enums, arrays, jsonb, domains)
+- [ ] Typed result shapes: known keys and types for `execute!` results
+- [ ] clj-kondo hooks / exported config for richer static checks
+- [ ] Window functions, CTE helpers, UNION in the DSL (they already work as raw HoneySQL data)
+- [ ] Custom type mappers (enum ↔ keyword, jsonb ↔ map)
