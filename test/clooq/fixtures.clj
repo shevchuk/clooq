@@ -38,6 +38,24 @@
               {:name "amount" :type :decimal :db-type "numeric" :precision 10 :scale 2 :nullable? true}]
     :primary-key ["id"]}))
 
+(def docs
+  (s/table
+   {:name "docs"
+    :columns [{:name "id" :type :bigint :primary-key? true :has-default? true}
+              {:name "tags" :type :array :db-type "_text" :element-type :text :nullable? true}
+              {:name "moods" :type :array :db-type "_mood" :element-type :enum
+               :enum-values ["happy" "sad"] :nullable? true}
+              {:name "states" :type :array :db-type "\"billing\".\"_state\"" :element-type :enum
+               :enum-values ["open" "paid"] :nullable? true}
+              {:name "data" :type :jsonb :db-type "jsonb" :nullable? true}]
+    :primary-key ["id"]}))
+
+(def d-id (s/col docs "id"))
+(def d-tags (s/col docs "tags"))
+(def d-moods (s/col docs "moods"))
+(def d-states (s/col docs "states"))
+(def d-data (s/col docs "data"))
+
 (def t-id (s/col tickets "id"))
 (def t-code (s/col tickets "code"))
 (def t-mood (s/col tickets "mood"))

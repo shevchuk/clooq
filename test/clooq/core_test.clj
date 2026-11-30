@@ -4,7 +4,8 @@
             [clooq.schema :as s]
             [clooq.fixtures :refer [users orders u-id u-email u-age u-status
                                     u-created-at o-user-id o-total
-                                    tickets t-id t-code t-mood t-state]]))
+                                    tickets t-id t-code t-mood t-state
+                                    docs d-id d-tags d-moods d-states d-data]]))
 
 (defn- error-kind [thunk]
   (try (thunk) nil
@@ -176,6 +177,44 @@
   (is (map? (q/insert-into tickets {t-code "12345678" t-mood "sad"})) "exactly at the limit is fine")
   (testing "comparisons with longer strings are allowed (they just don't match)"
     (is (vector? (q/= t-code "123456789")))))
+
+(deftest arrays
+  (testing "vector literals for array columns become typed ARRAY[...] casts"
+    (is (= ["INSERT INTO docs (tags) VALUES (CAST(ARRAY[?, ?] AS text[]))" "a" "b"]
+           (q/format (q/insert-into docs {d-tags ["a" "b"]}))))
+    (is (= ["INSERT INTO docs (moods) VALUES (CAST(ARRAY[?] AS mood[]))" "sad"]
+           (q/format (q/insert-into docs {:moods ["sad"]}))))
+    (is (= ["UPDATE docs SET states = CAST(ARRAY[?] AS \"billing\".\"state\"[]) WHERE docs.id = ?" "paid" 1]
+           (q/format (q/update docs (q/set {d-states ["paid"]}) (q/where (q/= d-id 1))))))
+    (is (= ["INSERT INTO docs (tags) VALUES (CAST(ARRAY[] AS text[]))"]
+           (q/format (q/insert-into docs {d-tags []})))
+        "empty array needs the cast to have a type"))
+  (testing "array elements are type- and enum-checked"
+    (throws-kind? :type-mismatch (q/insert-into docs {d-tags ["a" 1]}))
+    (throws-kind? :invalid-enum-value (q/insert-into docs {d-moods ["sad" "angry"]}))
+    (throws-kind? :invalid-enum-value (q/set {d-states ["void"]}))
+    (is (map? (q/insert-into docs {d-tags ["a" nil]})) "NULL elements are allowed"))
+  (testing "expressions are left alone"
+    (is (= ["UPDATE docs SET tags = ARRAY_APPEND(docs.tags, ?)" "x"]
+           (q/format (q/update docs (q/set {d-tags [:array_append d-tags "x"]}))))))
+  (testing "array-cast-type"
+    (is (= "int4[]" (q/array-cast-type {:db-type "_int4"})))
+    (is (= "\"billing\".\"state\"[]" (q/array-cast-type {:db-type "\"billing\".\"_state\""})))
+    (is (= "INTEGER ARRAY" (q/array-cast-type {:db-type "INTEGER ARRAY"})))))
+
+(deftest json-values
+  (testing "maps and vectors for json columns become a JsonParam cast to the column type"
+    (let [[sql p] (q/format (q/insert-into docs {d-data {:a 1 :tags ["x"]}}))]
+      (is (= "INSERT INTO docs (data) VALUES (CAST(? AS jsonb))" sql))
+      (is (instance? clooq.core.JsonParam p))
+      (is (= (q/->JsonParam {:a 1 :tags ["x"]}) p)))
+    (is (= ["UPDATE docs SET data = CAST(? AS jsonb)" (q/->JsonParam [1 2])]
+           (q/format (q/update docs (q/set {d-data [1 2]}))))))
+  (testing "a JSON string is cast directly"
+    (is (= ["UPDATE docs SET data = CAST(? AS jsonb)" "{\"a\":1}"]
+           (q/format (q/update docs (q/set {d-data "{\"a\":1}"}))))))
+  (testing "json maps are data, not subqueries: clause-like keys are not validated"
+    (is (string? (first (q/format (q/insert-into docs {d-data {:values [1] :where "x" :select nil}})))))))
 
 (deftest dialect-options-pass-through
   (is (= ["SELECT \"users\".\"email\" FROM \"users\""]

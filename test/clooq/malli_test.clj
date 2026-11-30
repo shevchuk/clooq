@@ -67,8 +67,8 @@
     "js"       :any
     "bin"      'bytes?
     "en"       [:enum "a" "b"]
-    "arr"      [:vector [:int {:min Integer/MIN_VALUE :max Integer/MAX_VALUE}]]
-    "earr"     [:vector [:enum "x" "y"]]
+    "arr"      [:vector [:maybe [:int {:min Integer/MIN_VALUE :max Integer/MAX_VALUE}]]]
+    "earr"     [:vector [:maybe [:enum "x" "y"]]]
     "geo"      :any
     "opt"      [:maybe [:int {:min Integer/MIN_VALUE :max Integer/MAX_VALUE}]]))
 
@@ -103,6 +103,7 @@
     (is (not (valid? "u" (str (random-uuid)))))
     (is (valid? "bin" (byte-array 2)))
     (is (valid? "arr" [1 2 3]))
+    (is (valid? "arr" [1 nil 3]) "array elements can be NULL")
     (is (not (valid? "arr" ["1"])))
     (is (valid? "earr" ["x" "y"]))
     (is (not (valid? "earr" ["z"])))

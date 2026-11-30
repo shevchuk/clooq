@@ -20,7 +20,7 @@
     date / time      -> :time/local-date, :time/local-time, :time/offset-time
     timestamp        -> :time/local-date-time;  timestamptz -> :time/instant
     enum             -> [:enum label ...]
-    array            -> [:vector <element schema>]
+    array            -> [:vector [:maybe <element schema>]]
     json/jsonb, other -> :any (override per column with :overrides)
   Nullable columns are wrapped in [:maybe ...]."
   (:require [malli.core :as m]
@@ -127,7 +127,8 @@
    (let [override  (get (overrides-index overrides) (column-key col))
          base      (or override
                        (if (= :array (:type col))
-                         [:vector (base-type-form (:element-type col) col)]
+                         ;; PostgreSQL array elements can always be NULL
+                         [:vector [:maybe (base-type-form (:element-type col) col)]]
                          (base-type-form (:type col) col)))
          nullable? (if (contains? opts :nullable?) (:nullable? opts) (:nullable? col))]
      (if nullable? [:maybe base] base))))

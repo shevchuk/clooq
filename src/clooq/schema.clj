@@ -132,8 +132,9 @@
   [a b]
   (or (nil? a) (nil? b) (= a b)
       (= #{a b} #{:date :timestamp})
-      ;; PostgreSQL enums accept string literals (clooq casts them)
-      (= #{a b} #{:enum :text})))
+      ;; PostgreSQL enums and json accept string literals (clooq casts them)
+      (= #{a b} #{:enum :text})
+      (= #{a b} #{:json :text})))
 
 ;; ---------------------------------------------------------------------------
 ;; Constructors

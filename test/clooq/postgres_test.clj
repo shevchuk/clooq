@@ -4,10 +4,17 @@
   WARNING: recreates the `public` schema of that database."
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [malli.core :as m]
+            [malli.error :as me]
             [next.jdbc :as jdbc]
             [clooq.codegen :as codegen]
             [clooq.core :as q]
-            [clooq.introspect :as introspect]))
+            [clooq.introspect :as introspect]
+            [clooq.malli :as cm]
+            [clooq.schema :as s]
+            [clooq.types :as ct])
+  (:import (java.time Instant LocalDate LocalDateTime LocalTime OffsetTime ZoneOffset)
+           (java.time.temporal ChronoUnit)))
 
 (def pg-url (System/getenv "CLOOQ_PG_URL"))
 
@@ -36,7 +43,12 @@
       amount NUMERIC(12,2) NOT NULL,
       state billing.state NOT NULL DEFAULT 'open',
       history user_status[],
-      issued_on DATE NOT NULL DEFAULT current_date)"])
+      issued_on DATE NOT NULL DEFAULT current_date)"
+   "CREATE TABLE all_types (
+      id SERIAL PRIMARY KEY,
+      tsz TIMESTAMPTZ, ts TIMESTAMP, d DATE, t TIME, ttz TIMETZ,
+      js JSONB, jn JSON, r REAL, f FLOAT8, n NUMERIC(10,2), u UUID, b BYTEA, m user_status,
+      ia INT4[], ta TEXT[], ea user_status[], tsa TIMESTAMPTZ[], da DATE[])"])
 
 (use-fixtures :once
   (fn [t]
@@ -75,13 +87,65 @@
              (-> (by-name "invoices") :foreign-keys first :references))
           "FK into the default schema is normalized to nil"))))
 
+(defn- all-types-table []
+  (->> (introspect/introspect *ds* {:include "all_types"}) :tables first s/table))
+
+(defn- normalize-bytes [row k]
+  (update row k #(some-> ^bytes % vec)))
+
+(deftest postgres-type-round-trip
+  (when *ds*
+    (let [t    (all-types-table)
+          col  #(s/col t %)
+          inst (-> (Instant/now) (.truncatedTo ChronoUnit/MICROS))
+          vals {"tsz" inst
+                "ts"  (LocalDateTime/of 2026 1 2 3 4 5 123456000)
+                "d"   (LocalDate/of 2026 1 2)
+                "t"   (LocalTime/of 3 4 5)
+                "ttz" (OffsetTime/of 3 4 5 0 (ZoneOffset/ofHours 2))
+                "js"  {:a 1 :b [1 "two"] :c {:d nil}}
+                "jn"  [1 "two" {:three 3}]
+                "r"   0.5
+                "f"   0.1
+                "n"   12.34M
+                "u"   (random-uuid)
+                "b"   (.getBytes "bytes" "UTF-8")
+                "m"   "blocked"
+                "ia"  [1 2 3]
+                "ta"  ["a" nil "c"]
+                "ea"  ["active" "blocked"]
+                "tsa" [inst]
+                "da"  [(LocalDate/of 2026 1 2)]}
+          {id :all_types/id} (q/execute-one! *ds* (q/insert-into t (update-keys vals col)
+                                                                 (q/returning (col "id"))))
+          row (q/execute-one! *ds* (q/select t (q/from t) (q/where (q/= (col "id") id)))
+                              {:builder-fn ct/as-maps})]
+      (testing "every value reads back as the same Clojure/java.time value"
+        (is (= (-> (update-keys vals #(keyword "all_types" %)) (assoc :all_types/id id)
+                   (normalize-bytes :all_types/b))
+               (normalize-bytes row :all_types/b))))
+      (testing "rows read with clooq.types validate against clooq.malli row schemas"
+        (is (nil? (me/humanize (m/explain (cm/row t) row)))))
+      (testing "NULLs and empty arrays"
+        (let [{id2 :all_types/id} (q/execute-one! *ds* (q/insert-into t {(col "ia") [] (col "js") nil}
+                                                                      (q/returning (col "id"))))
+              row2 (q/execute-one! *ds* (q/select [(col "ia") (col "js") (col "ta")] (q/from t)
+                                                  (q/where (q/= (col "id") id2)))
+                                   {:builder-fn ct/as-maps})]
+          (is (= {:all_types/ia [] :all_types/js nil :all_types/ta nil} row2))))
+      (testing "json string literal and jsonb comparison"
+        (q/execute! *ds* (q/update t (q/set {(col "js") "{\"k\": \"v\"}"}) (q/where (q/= (col "id") id))))
+        (is (= {:all_types/js {:k "v"}}
+               (q/execute-one! *ds* (q/select [(col "js")] (q/from t) (q/where (q/= (col "id") id)))
+                               {:builder-fn ct/as-maps})))))))
+
 (deftest postgres-generate-and-query
   (when *ds*
     (let [dir (tmp-dir)
           {:keys [written]} (codegen/generate-from-schema
                              (introspect/introspect *ds* {:schemas ["public" "billing"]})
                              {:ns-prefix 'pg.db :out-dir (str dir)})]
-      (is (= 2 (count written)))
+      (is (= 3 (count written)))
       (load-file (str (io/file dir "pg/db/users.clj")))
       (load-file (str (io/file dir "pg/db/billing/invoices.clj")))
       (let [users    (v 'pg.db.users 'table)

@@ -156,13 +156,54 @@
         (c/= :between op)
         (doseq [v (rest (rest form))] (check-pair! form a v))))))
 
+(defn literal-seq?
+  "A vector of values (not a HoneySQL expression like [:now] / [:raw ...])."
+  [v]
+  (c/and (vector? v)
+         (c/or (empty? v) (c/not (c/or (keyword? (first v)) (symbol? (first v)))))))
+
+(defn- literal-value?
+  "Is `v` a literal (array/json data) for `col` rather than an expression?"
+  [col v]
+  (case (:type col)
+    :array (literal-seq? v)
+    (:json :jsonb) (c/or (map? v) (literal-seq? v))
+    false))
+
+(defn array-cast-type
+  "SQL array type of an array column for CAST: _int4 -> int4[],
+  \"billing\".\"_state\" -> \"billing\".\"state\"[], H2 INTEGER ARRAY as is."
+  [col]
+  (let [t (str (:db-type col))]
+    (cond
+      (clojure.string/starts-with? t "_") (str (subs t 1) "[]")
+      (clojure.string/includes? t ".\"_") (str (clojure.string/replace t ".\"_" ".\"") "[]")
+      :else t)))
+
+(defn- check-array-elements! [col v]
+  (let [eg (s/type-group (:element-type col))]
+    (doseq [e v :when (some? e)]
+      (let [g (expr-group e)]
+        (when-not (s/compatible? eg g)
+          (throw (ex-info (str "Type mismatch in array for " (show col) ": elements are "
+                               (some-> (:element-type col) name) ", but " (pr-str e) " is "
+                               (if g (name g) "of unknown type"))
+                          {:clooq/error :type-mismatch :column (show col)})))
+        (when (c/and (c/= :enum (:element-type col)) (string? e) (seq (:enum-values col))
+                     (c/not (some #{e} (:enum-values col))))
+          (throw (ex-info (str "Invalid value " (pr-str e) " in enum array " (show col)
+                               "; allowed: " (clojure.string/join ", " (:enum-values col)))
+                          {:clooq/error :invalid-enum-value :column (show col) :value e})))))))
+
 (defn- check-assign! [col v]
+  (when (c/and (c/= :array (:type col)) (literal-seq? v))
+    (check-array-elements! col v))
   (if (nil? v)
     (when-not (:nullable? col)
       (throw (ex-info (str "Cannot assign NULL to NOT NULL column " (show col))
                       {:clooq/error :null-into-not-null :column (show col)})))
     (let [cg (s/type-group (:type col))
-          vg (expr-group v)]
+          vg (if (literal-value? col v) nil (expr-group v))]
       (when-not (s/compatible? cg vg)
         (throw (ex-info (str "Type mismatch assigning to " (show col) ": "
                              (describe-operand col cg) ", but value " (describe-operand v vg))
@@ -261,19 +302,20 @@
       (case k
         :set
         (doseq [[ck cv] v]
-          (when-let [col (resolve-target-column target ck)]
-            (walk-expr! col scope)
-            (check-assign! col cv))
-          (walk-expr! cv scope))
+          (let [col (resolve-target-column target ck)]
+            (when col
+              (walk-expr! col scope)
+              (check-assign! col cv))
+            (when-not (literal-value? col cv) (walk-expr! cv scope))))
 
         :values
         (doseq [row (as-seq v)]
           (if (map? row)
             (do (when (c/and target (:insert-into q)) (check-required-columns! target row))
                 (doseq [[ck cv] row]
-                  (when-let [col (resolve-target-column target ck)]
-                    (check-assign! col cv))
-                  (walk-expr! cv scope)))
+                  (let [col (resolve-target-column target ck)]
+                    (when col (check-assign! col cv))
+                    (when-not (literal-value? col cv) (walk-expr! cv scope)))))
             (walk-expr! row scope)))
 
         (:on-conflict :columns :do-update-set :on-duplicate-key-update)
@@ -291,53 +333,75 @@
   q)
 
 ;; ---------------------------------------------------------------------------
-;; Enum casts
+;; Literal coercion by column type
 ;;
-;; PostgreSQL rejects `enum_col = ?` / `INSERT ... VALUES (?)` when the
-;; parameter is sent as varchar (pgjdbc's default). String literals that
-;; meet an enum column are therefore rendered as CAST(? AS <enum type>).
+;; Where a literal meets a column of a known type, render it so the
+;; database accepts it regardless of how the driver types the parameter:
+;;   enum  + string        -> CAST(? AS mood)          (pgjdbc sends varchar)
+;;   array + vector        -> CAST(ARRAY[?, ?] AS int4[])
+;;   json  + map/vector/str -> CAST(? AS jsonb)         (needs clooq.types to
+;;                                                      serialize maps/vectors)
 
-(defn- enum-cast [col v]
-  (if (c/and (s/column? col) (c/= :enum (:type col)) (string? v) (:db-type col))
-    [:cast v [:raw (:db-type col)]]
-    v))
+(deftype JsonParam [value]
+  Object
+  (equals [_ other] (c/and (instance? JsonParam other) (c/= value (.-value ^JsonParam other))))
+  (hashCode [_] (hash value))
+  (toString [_] (str "#clooq/json " (pr-str value))))
 
-(declare cast-enums)
+(defmethod print-method JsonParam [p ^java.io.Writer w]
+  (.write w (str p)))
 
-(defn- cast-compare [form]
+(defn- coerce-value [col v]
+  (let [t (:type col)]
+    (cond
+      (c/not (c/and (s/column? col) (:db-type col))) v
+      (c/and (c/= :enum t) (string? v))
+      [:cast v [:raw (:db-type col)]]
+      (c/and (c/= :array t) (literal-seq? v))
+      [:cast [:array v] [:raw (array-cast-type col)]]
+      (c/and (contains? #{:json :jsonb} t) (string? v))
+      [:cast v [:raw (:db-type col)]]
+      (c/and (contains? #{:json :jsonb} t) (c/or (map? v) (literal-seq? v)))
+      [:cast [:lift (->JsonParam v)] [:raw (:db-type col)]]
+      :else v)))
+
+(declare coerce-literals)
+
+(defn- coerce-compare [form]
   (if (c/and (vector? form) (keyword? (first form)))
     (let [[op a b] form]
       (cond
         (contains? comparison-ops op)
-        (c/assoc form 1 (enum-cast b a) 2 (enum-cast a b))
-        (c/and (contains? #{:in :not-in} op) (vector? b) (c/not (keyword? (first b))))
-        (c/assoc form 2 (mapv #(enum-cast a %) b))
+        (c/assoc form 1 (coerce-value b a) 2 (coerce-value a b))
+        (c/and (contains? #{:in :not-in} op) (literal-seq? b))
+        (c/assoc form 2 (mapv #(coerce-value a %) b))
         (c/= :between op)
-        (into [op a] (map #(enum-cast a %)) (drop 2 form))
+        (into [op a] (map #(coerce-value a %)) (drop 2 form))
         :else form))
     form))
 
-(defn- cast-assignments [m target]
+(defn- coerce-assignments [m target]
   (into {} (map (fn [[k v]]
-                  (let [col (try (resolve-target-column target k) (catch Exception _ nil))]
-                    [k (if col (enum-cast col v) (cast-enums v target))])))
+                  (let [col (try (resolve-target-column target k) (catch Exception _ nil))
+                        v'  (if col (coerce-value col v) v)]
+                    [k (if (identical? v v') (coerce-literals v target) v')])))
         m))
 
-(defn- cast-enums [x target]
+(defn- coerce-literals [x target]
   (cond
     (c/or (s/column? x) (s/table? x)) x
     (map? x)
     (let [t (c/or (target-table x) target)]
       (into {} (map (fn [[k v]]
                       [k (case k
-                           :set (cast-assignments v t)
+                           :set (coerce-assignments v t)
                            :values (if (c/and (sequential? v) (every? map? v))
-                                     (mapv #(cast-assignments % t) v)
-                                     (cast-enums v t))
-                           (cast-enums v t))]))
+                                     (mapv #(coerce-assignments % t) v)
+                                     (coerce-literals v t))
+                           (coerce-literals v t))]))
             x))
-    (vector? x) (cast-compare (mapv #(cast-enums % target) x))
-    (seq? x) (doall (map #(cast-enums % target) x))
+    (vector? x) (coerce-compare (mapv #(coerce-literals % target) x))
+    (seq? x) (doall (map #(coerce-literals % target) x))
     :else x))
 
 (defn format
@@ -346,7 +410,7 @@
   ([q] (format q nil))
   ([q opts]
    (validate! q)
-   (hsql/format (->honey (cast-enums q nil)) opts)))
+   (hsql/format (->honey (coerce-literals q nil)) opts)))
 
 ;; ---------------------------------------------------------------------------
 ;; Query composition
