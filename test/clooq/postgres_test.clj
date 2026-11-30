@@ -316,7 +316,16 @@
             (q/execute! *ds* (q/insert-into users {u-email "ann@x.io" u-age 32}
                                             (q/on-conflict u-email) (q/do-update-set u-age)))
             (is (= {:users/age 32}
-                   (q/execute-one! *ds* (q/select [u-age] (q/from users) (q/where (q/= u-id ann)))))))
+                   (q/execute-one! *ds* (q/select [u-age] (q/from users) (q/where (q/= u-id ann))))))
+            (testing "with an expression over the existing row and EXCLUDED, and a WHERE"
+              (q/execute! *ds* (q/insert-into users {u-email "ann@x.io" u-age 10}
+                                              (q/on-conflict u-email)
+                                              {:do-update-set {u-age [:+ u-age :excluded.age]}}))
+              (q/execute! *ds* (q/insert-into users {u-email "ann@x.io" u-age 99}
+                                              (q/on-conflict u-email)
+                                              {:do-update-set {:fields [u-age] :where (q/= u-age -1)}}))
+              (is (= {:users/age 42}
+                     (q/execute-one! *ds* (q/select [u-age] (q/from users) (q/where (q/= u-id ann))))))))
 
           (testing "validation catches what PostgreSQL would reject"
             (is (thrown? clojure.lang.ExceptionInfo (q/= u-uid (str ann-uid))))

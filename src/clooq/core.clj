@@ -26,7 +26,10 @@
 ;; Rendering schema objects to HoneySQL
 
 (def ^:private bare-column-clauses
-  "Clauses where SQL requires unqualified column names."
+  "Clauses that name target columns, which SQL requires unqualified. Only the
+  names themselves are bare: expressions inside these clauses (a DO UPDATE
+  value or WHERE) keep their qualifiers, because there PostgreSQL sees both
+  the target row and EXCLUDED and rejects a bare column as ambiguous."
   #{:on-conflict :columns :do-update-set :on-duplicate-key-update})
 
 (defn- column-kw [col]
@@ -62,25 +65,42 @@
     (mapv #(if (c/and (vector? %) (::expr (meta %))) [%] %) items)
     items))
 
+(declare ->honey)
+
+(defn- bare-names
+  "A target-column clause: its column names bare, anything else (an
+  expression, a WHERE, {:on-constraint ..}) rendered as usual. Map form of
+  DO UPDATE SET: {col expr ...} or {:fields [cols] :where expr}."
+  [v]
+  (cond
+    (s/column? v) (keyword (:name v))
+    (map? v) (into {} (map (fn [[k x]]
+                             [(if (s/column? k) (keyword (:name k)) k)
+                              (if (c/= :fields k) (bare-names x) (->honey x))]))
+                   v)
+    (vector? v) (mapv #(if (c/or (s/column? %) (map? %)) (bare-names %) (->honey %)) v)
+    (seq? v) (doall (map bare-names v))
+    :else (->honey v)))
+
 (defn ->honey
   "Replace clooq schema objects in `x` with plain HoneySQL data.
-  Columns used as map keys (e.g. in :set / :values rows) become bare
-  column names; elsewhere they are qualified with their table or alias."
-  ([x] (->honey x false))
-  ([x bare?]
-   (cond
-     (s/column? x) (if bare? (keyword (:name x)) (column-kw x))
-     (s/table? x) (table-ref x)
-     (map? x) (into {}
-                    (map (fn [[k v]]
-                           (let [v  (if (contains? selection-clauses k) (wrap-selection v) v)
-                                 v' (->honey v (c/or bare? (contains? bare-column-clauses k)))]
-                             [(if (s/column? k) (keyword (:name k)) k)
-                              (if (c/= :values k) (fill-defaults v') v')])))
-                    x)
-     (vector? x) (mapv #(->honey % bare?) x)
-     (seq? x) (doall (map #(->honey % bare?) x))
-     :else x)))
+  Columns used as map keys (e.g. in :set / :values rows) and the target
+  columns of ON CONFLICT / DO UPDATE SET become bare column names;
+  elsewhere they are qualified with their table or alias."
+  [x]
+  (cond
+    (s/column? x) (column-kw x)
+    (s/table? x) (table-ref x)
+    (map? x) (into {}
+                   (map (fn [[k v]]
+                          (let [v  (if (contains? selection-clauses k) (wrap-selection v) v)
+                                v' (if (contains? bare-column-clauses k) (bare-names v) (->honey v))]
+                            [(if (s/column? k) (keyword (:name k)) k)
+                             (if (c/= :values k) (fill-defaults v') v')])))
+                   x)
+    (vector? x) (mapv ->honey x)
+    (seq? x) (doall (map ->honey x))
+    :else x))
 
 ;; ---------------------------------------------------------------------------
 ;; Type checking

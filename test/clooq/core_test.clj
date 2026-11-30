@@ -124,6 +124,26 @@
          (q/format (q/insert-into users {u-email "a@b.c"}
                                   (q/on-conflict u-email) (q/do-nothing))))))
 
+(deftest upsert-expressions-stay-qualified
+  (testing "only the SET targets and the conflict columns are bare; expressions keep their table"
+    (is (= [(str "INSERT INTO users (email, age) VALUES (?, ?) ON CONFLICT (email) "
+                 "DO UPDATE SET age = users.age + excluded.age")
+            "a@b.c" 1]
+           (q/format (q/insert-into users {u-email "a@b.c" u-age 1}
+                                    (q/on-conflict u-email)
+                                    {:do-update-set {u-age [:+ u-age :excluded.age]}})))))
+  (testing ":fields with a WHERE (the existing row is named by its table)"
+    (is (= [(str "INSERT INTO users (email, age) VALUES (?, ?) ON CONFLICT (email) "
+                 "DO UPDATE SET age = EXCLUDED.age WHERE users.status = ?")
+            "a@b.c" 1 "active"]
+           (q/format (q/insert-into users {u-email "a@b.c" u-age 1}
+                                    (q/on-conflict u-email)
+                                    {:do-update-set {:fields [u-age] :where (q/= u-status "active")}})))))
+  (testing "the plain column list is unchanged"
+    (is (= ["INSERT INTO users (email, age) VALUES (?, ?) ON CONFLICT (email) DO UPDATE SET age = EXCLUDED.age"
+            "a@b.c" 1]
+           (q/format (q/insert-into users {u-email "a@b.c" u-age 1} (q/on-conflict u-email) (q/do-update-set u-age)))))))
+
 (deftest update-and-delete
   (is (= ["UPDATE users SET status = ?, age = NULL WHERE users.id = ?" "blocked" 7]
          (q/format (q/update users (q/set {u-status "blocked" u-age nil}) (q/where (q/= u-id 7))))))
