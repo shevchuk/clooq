@@ -12,6 +12,8 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 - encoding values on the way in and decoding them on the way out;
 - malli schemas for API payloads, query results and test data.
 
+> **Database support:** PostgreSQL only, for now. See [Database support](#database-support).
+
 ```clojure
 (require '[clooq.core :as q]
          '[myapp.db.users :as users]
@@ -44,6 +46,29 @@ schema becomes code and data**. One snapshot of the schema drives four things:
    JDBC and decode what comes back, keyed and shaped as the query says.
 
 Diagram source: [`docs/architecture.puml`](docs/architecture.puml).
+
+## Database support
+
+**PostgreSQL is the only supported database.** It's what clooq is tested against,
+including property tests with every column type.
+
+H2 is used in the test suite, in PostgreSQL compatibility mode, to run fast
+tests without a server. It is not a supported target.
+
+Other databases (MySQL, SQLite, SQL Server, …) aren't supported. The generic
+parts would probably work: introspection through JDBC metadata, query building,
+validation of names, scope and basic types. These parts assume PostgreSQL:
+
+| Feature | PostgreSQL-specific because |
+|---|---|
+| Enums | Labels are read from `pg_enum`; values are sent as `CAST(? AS type)` |
+| Arrays | `CAST(ARRAY[…] AS t[])` and PostgreSQL array literals for parameters |
+| json / jsonb | `CAST(? AS jsonb)` |
+| Result inference | SUM/AVG result types and the names of unaliased columns follow PostgreSQL's rules |
+| Test data generators | Value ranges, precision and text rules are PostgreSQL's |
+
+Supporting another database means one dialect implementation per row of this
+table, plus a test suite against that database. It's on the roadmap, not done.
 
 ## Why not just HoneySQL?
 
@@ -246,6 +271,7 @@ schema-driven boundary come on top of that.
 - Teams coming from jOOQ who miss this workflow.
 
 **Poor fit:**
+- Databases other than PostgreSQL (see [Database support](#database-support)).
 - Small apps with a dozen tables and good integration tests. Those tests already hit the DB, so clooq's errors would arrive only slightly earlier.
 - Teams that prefer SQL in `.sql` files (HugSQL style).
 
@@ -493,7 +519,7 @@ differ in nearly every design decision:
 | Connections | Global `defdb` with a built-in C3P0 pool | Any next.jdbc connectable; no global state |
 | JDBC layer | clojure.java.jdbc | next.jdbc |
 | API schemas, test data | — | Insert/patch/result schemas, a named registry, generators |
-| Databases | Many (MySQL, PostgreSQL, Oracle, …) | Tested on PostgreSQL and H2 |
+| Databases | Many (MySQL, PostgreSQL, Oracle, …) | PostgreSQL only (H2 used in tests) |
 | Maturity | Years of production use; unmaintained | New, no users yet |
 
 Why Korma faded, and what clooq does about each reason:
@@ -564,6 +590,7 @@ Next:
 - [ ] Many-to-many shortcut for `q/with` (through a join table in one step)
 - [ ] Per-parent limits in `q/with` (top N related rows per parent, via a window function)
 - [ ] Check migrations without managing a database: start a throwaway PostgreSQL automatically, apply the migrations, run the check
+- [ ] Other databases (MySQL, SQLite, …): a dialect for enums, arrays, json and result rules, plus a test suite per database
 - [ ] clj-kondo hooks / exported config for richer static checks
 - [ ] Window functions, CTE helpers, UNION in the DSL (they already work as raw HoneySQL data)
 - [ ] reitit/OpenAPI example
