@@ -16,6 +16,28 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 >
 > **Database support:** PostgreSQL only, for now. See [Database support](#database-support).
 
+## Contents
+
+**Learn it, step by step**
+1. [A first look](#a-first-look): one query, read line by line.
+2. [Why not just HoneySQL?](#why-not-just-honeysql) and [Should you use it?](#should-you-use-it)
+3. [Getting started](#getting-started): add the dependency and generate the code.
+4. [Tutorial: your first queries](#tutorial-your-first-queries): select, filter, aggregate,
+   join, write, parameters, transactions, related rows, and what a mistake looks like.
+5. [SQL to clooq cookbook](#sql-to-clooq-cookbook): about 90 SQL statements next to their
+   clooq equivalents.
+
+**Understand it**
+6. [How clooq works](#how-clooq-works), [Steps](#steps), [Two styles, one validator](#two-styles-one-validator),
+   [Related rows](#related-rows-qwith), [Keys](#keys), [The database boundary](#the-database-boundary), [Malli](#malli)
+7. [Code generation and the snapshot](#code-generation-and-the-snapshot) and
+   [How the check works](#how-the-check-works) (the CI drift check)
+8. [Design principles](#design-principles), [Performance](#performance),
+   [Compared with Korma](#compared-with-korma), [Namespaces](#namespaces),
+   [Development](#development), [Status / roadmap](#status--roadmap)
+
+## A first look
+
 ```clojure
 (require '[clooq.core :as q]
          '[myapp.db.users :as users]
@@ -35,42 +57,21 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 ;;    [:map [:users/email :string] [:spent [:maybe :clooq/decimal]]]
 ```
 
-## How it works
-
-![How clooq works](docs/architecture.svg)
-
-1. **Build time.** The live database is introspected into a snapshot
-   (`schema.edn`), and table namespaces are generated from it. The drift check
-   compares the database, the snapshot and the code in CI.
-2. **Run time.** Your queries use the generated tables and columns. Each query is
-   validated, coerced, rendered by HoneySQL and prepared once, then executed.
-3. **The boundary.** The same column schemas check what you write, encode it for
-   JDBC and decode what comes back, keyed and shaped as the query says.
-
-Diagram source: [`docs/architecture.puml`](docs/architecture.puml).
-
-## Database support
-
-**PostgreSQL is the only supported database.** It's what clooq is tested against,
-including property tests with every column type.
-
-H2 is used in the test suite, in PostgreSQL compatibility mode, to run fast
-tests without a server. It is not a supported target.
-
-Other databases (MySQL, SQLite, SQL Server, …) aren't supported. The generic
-parts would probably work: introspection through JDBC metadata, query building,
-validation of names, scope and basic types. These parts assume PostgreSQL:
-
-| Feature | PostgreSQL-specific because |
-|---|---|
-| Enums | Labels are read from `pg_enum`; values are sent as `CAST(? AS type)` |
-| Arrays | `CAST(ARRAY[…] AS t[])` and PostgreSQL array literals for parameters |
-| json / jsonb | `CAST(? AS jsonb)` |
-| Result inference | SUM/AVG result types and the names of unaliased columns follow PostgreSQL's rules |
-| Test data generators | Value ranges, precision and text rules are PostgreSQL's |
-
-Supporting another database means one dialect implementation per row of this
-table, plus a test suite against that database. It's on the roadmap, not done.
+Read it from the top:
+- **`users/email`, `users/table`, `orders/total` are ordinary vars.** clooq generates one
+  namespace per table from your database. If a column is renamed or dropped, regenerating
+  removes its var, and every use of it becomes an "unresolved var" error in the editor and
+  the compiler.
+- **`q/select`, `q/from`, `q/where` build data.** The result is a plain HoneySQL map.
+  Nothing has touched the database yet, and you can print it, merge it with other
+  fragments, or hand it to HoneySQL.
+- **`q/on-fk` writes the join condition** from the foreign key between the two tables.
+- **`q/param`** marks a named parameter, bound when the query runs.
+- **`q/execute!` does the rest:** it checks the query against the schema (types,
+  columns in scope, NULLs), renders SQL with HoneySQL, runs it through next.jdbc, and
+  decodes the values. The `Instant` goes in as a timestamp and `30.50M` comes back as a
+  `BigDecimal`, because the column types say so. `spent` is `nil` for a user without
+  orders, and clooq knew that it could be.
 
 ## Why not just HoneySQL?
 
@@ -135,130 +136,6 @@ works, so you can move one query at a time.
 same people who write the queries, with tests that run every query against a real
 database. There, schema drift is cheap to notice anyway.
 
-## How the check works
-
-(The *Build time* part of the [diagram](#how-it-works).)
-
-clooq checks a **real database**, not your migration scripts. It connects with
-JDBC, reads the structure the database reports (plus enum labels on PostgreSQL),
-and compares three things that must agree:
-
-```
-live database  ──introspect──>  resources/clooq/schema.edn  ──generate──>  src/myapp/db/*.clj
-                                (the snapshot, in git)                     (generated vars, in git)
-```
-
-Your code refers to the generated vars. When a column disappears from the
-database, regenerating removes its var, and every use of it becomes an unresolved
-var for the compiler and clj-kondo.
-
-`clooq.codegen/check!` compares the live database with the snapshot and the
-generated code, writes nothing, and exits with status 1 on any difference:
-
-```
-clooq: generated code does NOT match the database (regenerate it with clooq.codegen/generate!):
-  table without generated code: coupons (src/myapp/db/coupons.clj)
-  generated code of a table that is gone: src/myapp/db/order_items.clj
-  users (src/myapp/db/users.clj):
-    column added: users.phone varchar(20) NOT NULL DEFAULT
-    column dropped: age
-  schema snapshot differs
-```
-
-It compares:
-- **Tables:** present, missing or gone.
-- **Columns:** name, type, size/precision, nullability, default, enum labels,
-  array element type.
-- **Keys:** primary, unique and foreign keys.
-- **Generated files:** files that were edited by hand.
-
-**What you check depends on which database you point it at:**
-
-| Database | A passing check means |
-|---|---|
-| A fresh one, built from your migrations (CI) | The migrations in the repo and the code agree. **Use this one in CI.** |
-| Your local dev database | Your code matches your database, including changes not in the migrations |
-| Staging / production (read-only user) | The code matches what's deployed, so manual hotfixes and unapplied migrations show up |
-
-To check migrations, apply them to an empty database and run the check:
-
-```bash
-createdb app_ci
-your-migration-tool migrate --url postgresql://localhost/app_ci   # Flyway, Liquibase, migratus, ragtime, ...
-clojure -X:postgres:check :jdbc-url '"jdbc:postgresql://localhost/app_ci"' :ns-prefix myapp.db
-```
-
-The database applies the migrations itself, so any migration tool and any DDL
-works. The cost: generating and checking need a running database. Regenerating
-from the snapshot (`clojure -X:codegen`) doesn't.
-
-**Not covered:**
-- Queries written with plain keywords (`:users.email`) and SQL inside `q/raw`.
-- Check constraints, triggers, view definitions and permissions.
-- Changes in meaning when the type stays the same (e.g. a column that now holds
-  cents instead of euros).
-
-From Clojure: `(codegen/check opts)` returns the result as data.
-`(codegen/check! (assoc opts :exit? false))` throws instead of exiting, which
-suits a test.
-
-## Design principles
-
-These are the rules the code follows. When they conflict with convenience,
-they win.
-
-1. **Information is data.** A query is a HoneySQL map. Tables and columns are
-   records that print and read back as the data they are. The schema is an EDN
-   snapshot. Nothing hides behind objects or custom printers.
-2. **Maps are open.** Schemas accept keys they don't know, so a system can grow
-   by adding things. Remove unknown keys at the boundary (malli's
-   `strip-extra-keys-transformer`); don't reject them. Closed maps are opt-in.
-3. **Keys mean the same thing everywhere.** One key strategy (`clooq.keys`)
-   decides the keys of rows, result schemas, INSERT/UPDATE payloads and named
-   schemas. Result keys come from the query, not from what a JDBC driver happens
-   to report, so they are the same on every database.
-4. **Separate steps, each a function of data.**
-   `validate` → `coerce` → `render` → `prepare` → `execute!`. Each step can be
-   called and inspected on its own; `format` is just their composition.
-5. **Validation returns data.** `validate` returns every problem as a map
-   (`:clooq/error`, `:message`, details). Throwing is the caller's choice
-   (`validate!`).
-6. **No meaning in metadata.** Two equal values render the same SQL. Selection
-   shapes are settled when a query is built, and `q/as` is plain data.
-7. **The database is a boundary, handled by schemas.** The same malli column schema
-   does three jobs:
-   - it validates what you write;
-   - it encodes literals and parameters for JDBC;
-   - it decodes what comes back, via `db-transformer`.
-
-   Nothing is extended globally.
-8. **Compile once, run many.** Prepared queries, validators, decoders, encoders
-   and row readers are built once and reused. A clooq query should cost about
-   what the hand-written next.jdbc call costs (see [Performance](#performance)).
-9. **The snapshot is the source of truth.** The database is introspected into
-   `resources/clooq/schema.edn`. Generated code is derived from the snapshot, and
-   so is runtime use without codegen. The drift check compares all three.
-10. **Change freely until 1.0.** Nobody depends on clooq yet, so the design is
-    fixed rather than worked around. After 1.0, existing names keep their
-    meaning: things are added, not changed.
-
-## What else clooq checks and does
-
-Beyond keeping code and database in sync:
-
-| Problem | clooq |
-|---|---|
-| Table and column names typed by hand as keywords | Generated vars. A typo or a dropped column is an *unresolved var*, so the compiler and clj-kondo catch it |
-| `[:= :users.id "42"]` fails only at runtime in the DB | `Type mismatch in [:= :users.id "42"]: users.id is bigint (numeric), but "42" is text`, raised where you build the query |
-| `INSERT` with a string too long, a NULL into NOT NULL, an unknown enum label, a missing column | All problems are reported as data before the query runs |
-| `[:= :age nil]` | Error with a hint to use `q/is-null` |
-| A column from a table that isn't in FROM/JOIN | `Column orders.total is used, but orders is not in FROM/JOIN` |
-| Enums, arrays, jsonb, timestamptz need casts and conversions | Done from the column type: `CAST(? AS mood)`, `CAST(ARRAY[?, ?] AS int4[])`, `Instant` in and out, json data in and out |
-| You have to work out the result shape and its NULLs from outer joins yourself | `cm/result` infers it; `{:validate? true}` checks real rows against it |
-| Multi-row INSERT with differing keys silently writes NULL over defaults | Missing values become `DEFAULT` |
-| Join conditions written by hand | `q/on-fk` builds them from the foreign keys |
-| Nested related rows mean either N+1 queries or hand-written grouping code | `q/with` fetches them through foreign keys with one query per relation |
-
 ## Should you use it?
 
 clooq doesn't make SQL easier to write. HoneySQL already does that. What clooq changes
@@ -280,6 +157,1682 @@ schema-driven boundary come on top of that.
 **Honest limitations:**
 - Type checks run when a query is *constructed*. That's before execution, but it's still runtime, not compile time. Only the unresolved-var check is truly static.
 - In a hand-written HoneySQL map, HoneySQL's own rules apply. `{:select [(q/count)]}` means `count AS *`; use `[[(q/count)]]` or `q/as`. The `q/select` DSL handles this for you.
+
+## Database support
+
+**PostgreSQL is the only supported database.** It's what clooq is tested against,
+including property tests with every column type.
+
+H2 is used in the test suite, in PostgreSQL compatibility mode, to run fast
+tests without a server. It is not a supported target.
+
+Other databases (MySQL, SQLite, SQL Server, …) aren't supported. The generic
+parts would probably work: introspection through JDBC metadata, query building,
+validation of names, scope and basic types. These parts assume PostgreSQL:
+
+| Feature | PostgreSQL-specific because |
+|---|---|
+| Enums | Labels are read from `pg_enum`; values are sent as `CAST(? AS type)` |
+| Arrays | `CAST(ARRAY[…] AS t[])` and PostgreSQL array literals for parameters |
+| json / jsonb | `CAST(? AS jsonb)` |
+| Result inference | SUM/AVG result types and the names of unaliased columns follow PostgreSQL's rules |
+| Test data generators | Value ranges, precision and text rules are PostgreSQL's |
+
+Supporting another database means one dialect implementation per row of this
+table, plus a test suite against that database. It's on the roadmap, not done.
+
+## Getting started
+
+This section gets clooq into a project. The [tutorial](#tutorial-your-first-queries) after it
+shows the everyday calls, and the [cookbook](#sql-to-clooq-cookbook) maps SQL you know to clooq.
+
+clooq needs a **PostgreSQL** database (see [Database support](#database-support)),
+a JDK and the Clojure CLI tools.
+
+### 1. Add the dependency
+
+clooq is unpublished (see [Status / roadmap](#status--roadmap)), so depend on a
+checkout for now. In your project's `deps.edn`:
+
+```clojure
+{:deps {clooq/clooq              {:local/root "../clooq"}   ; path to this repository
+        org.postgresql/postgresql {:mvn/version "42.7.7"}}}  ; the JDBC driver
+```
+
+HoneySQL, next.jdbc and malli come in with clooq. Add
+`org.clojure/test.check` to your test alias if you want
+[generated test data](#malli). A `:local/root` path only works on the machine that
+has the checkout; for CI and teammates, depend on a git revision
+(`{:git/url "<repository url>" :git/sha "<sha>"}`) or a published jar.
+
+### 2. Add aliases for generation and the drift check
+
+The aliases in this repository's `deps.edn` belong to clooq itself. In your project,
+define your own:
+
+```clojure
+{:aliases
+ {:clooq/gen   {:exec-fn clooq.codegen/generate!
+                :exec-args {:ns-prefix myapp.db :out-dir "src"}}
+  :clooq/regen {:exec-fn clooq.codegen/generate-from-snapshot!   ; no database needed
+                :exec-args {:ns-prefix myapp.db :out-dir "src"}}
+  :clooq/check {:exec-fn clooq.codegen/check!
+                :exec-args {:ns-prefix myapp.db :out-dir "src"}}}}
+```
+
+`:ns-prefix` is the namespace prefix of the generated code (`myapp.db.users`,
+`myapp.db.orders`, ...). The JDBC driver and clooq must be on the classpath, which
+they are when they're in the top-level `:deps`.
+
+### 3. Generate the code from your database
+
+Point it at a database whose schema is current (for example your local development
+database):
+
+```bash
+clojure -X:clooq/gen :jdbc-url '"jdbc:postgresql://localhost/app?user=app"'
+```
+
+This writes two things. **Commit both.**
+
+| File | What |
+|---|---|
+| `resources/clooq/schema.edn` | The snapshot of the schema |
+| `src/myapp/db/<table>.clj` | One namespace per table, with a `table` var and one var per column |
+
+`:schemas`, `:include` / `:exclude` (table-name regexes), `:snapshot` and
+`:clean?` are described in [Code generation and the snapshot](#code-generation-and-the-snapshot).
+Never edit the generated files by hand: the drift check reports edited files.
+
+### 4. Create a datasource
+
+Any next.jdbc connectable works:
+
+```clojure
+(require '[next.jdbc :as jdbc])
+
+(def ds (jdbc/get-datasource {:dbtype "postgresql" :dbname "app" :user "app"}))
+;; or a connection pool such as HikariCP, or a transaction
+```
+
+### 5. Keep it in sync
+
+After every migration, regenerate the code and review the diff:
+
+```bash
+clojure -X:clooq/gen :jdbc-url '"jdbc:postgresql://localhost/app?user=app"'
+```
+
+A column that disappears from the database becomes an unresolved var in your code,
+so the compiler and clj-kondo point at every place that used it.
+
+In CI, apply your migrations to an empty database and run the drift check. It
+writes nothing and exits with status 1 if the database, the snapshot and the
+generated code disagree (see [How the check works](#how-the-check-works)):
+
+```bash
+createdb app_ci
+your-migration-tool migrate --url postgresql://localhost/app_ci
+clojure -X:clooq/check :jdbc-url '"jdbc:postgresql://localhost/app_ci"'
+```
+
+To get the generated code back without a database (a fresh checkout, a CI job that
+only builds), run `clojure -X:clooq/regen` from the committed snapshot.
+
+You can also skip code generation and read the snapshot at runtime; see
+[Code generation and the snapshot](#code-generation-and-the-snapshot).
+
+### Adopting it gradually
+
+A clooq query is a HoneySQL map, so you don't have to convert everything at once.
+Pass an existing map to `q/execute!`: parts that use plain keywords work as before
+and aren't checked. Replace keywords with generated vars query by query, and those
+queries get the checks.
+
+## Tutorial: your first queries
+
+This tutorial builds up from one table to joins, writes and related rows. Every example
+was run against a real PostgreSQL database, and the results shown are the real output.
+For a quick lookup of a particular SQL construct, use the [cookbook](#sql-to-clooq-cookbook).
+
+### The example database
+
+A small shop. You can paste this into an empty PostgreSQL database to follow along.
+
+```sql
+CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');
+
+CREATE TABLE users (
+  id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  email      VARCHAR(255) NOT NULL UNIQUE,
+  name       TEXT NOT NULL,
+  age        INTEGER,
+  status     TEXT NOT NULL DEFAULT 'active',
+  manager_id BIGINT REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE products (
+  id    BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  sku   VARCHAR(32) NOT NULL UNIQUE,
+  name  TEXT NOT NULL,
+  price NUMERIC(10,2) NOT NULL,
+  tags  TEXT[] NOT NULL DEFAULT '{}',
+  attrs JSONB
+);
+
+CREATE TABLE orders (
+  id        BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  user_id   BIGINT NOT NULL REFERENCES users(id),
+  total     NUMERIC(10,2) NOT NULL,
+  status    order_status NOT NULL DEFAULT 'new',
+  placed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE order_items (
+  order_id   BIGINT NOT NULL REFERENCES orders(id),
+  line_no    INTEGER NOT NULL,
+  product_id BIGINT NOT NULL REFERENCES products(id),
+  quantity   INTEGER NOT NULL,
+  PRIMARY KEY (order_id, line_no)
+);
+```
+
+<details>
+<summary>Sample data used for the results below</summary>
+
+```sql
+INSERT INTO users (id, email, name, age, status, manager_id, created_at) VALUES
+ (1, 'ann@x.io', 'Ann', 30, 'active',  NULL, '2026-01-10T09:00:00Z'),
+ (2, 'bob@x.io', 'Bob', 25, 'active',  1,    '2026-02-01T09:00:00Z'),
+ (3, 'cid@x.io', 'Cid', 41, 'blocked', 1,    '2026-03-15T09:00:00Z'),
+ (4, 'dee@x.io', 'Dee', NULL, 'active', 2,   '2026-04-20T09:00:00Z'),
+ (5, 'eli@x.io', 'Eli', 19, 'active',  2,    '2026-05-05T09:00:00Z');
+INSERT INTO products (id, sku, name, price, tags, attrs) VALUES
+ (1, 'MUG-1',  'Mug',      8.50, '{kitchen,gift}', '{"color":"red","size":{"h":9}}'),
+ (2, 'PEN-1',  'Pen',      1.20, '{office}',       '{"color":"blue"}'),
+ (3, 'DESK-1', 'Desk',   199.00, '{office,big}',   NULL),
+ (4, 'LAMP-1', 'Lamp',    35.00, '{}',             '{"color":"red"}');
+INSERT INTO orders (id, user_id, total, status, placed_at) VALUES
+ (1, 1,  17.00, 'paid',    '2026-02-01T10:00:00Z'),
+ (2, 1, 199.00, 'shipped', '2026-03-01T10:00:00Z'),
+ (3, 2,   2.40, 'new',     '2026-03-02T10:00:00Z'),
+ (4, 2,  35.00, 'paid',    '2026-04-01T10:00:00Z'),
+ (5, 3,   8.50, 'new',     '2026-04-02T10:00:00Z');
+INSERT INTO order_items (order_id, line_no, product_id, quantity) VALUES
+ (1,1,1,2),(2,1,3,1),(3,1,2,2),(4,1,4,1),(5,1,1,1);
+SELECT setval(pg_get_serial_sequence('users','id'), 5);
+SELECT setval(pg_get_serial_sequence('products','id'), 4);
+SELECT setval(pg_get_serial_sequence('orders','id'), 5);
+```
+
+</details>
+
+Generating the code (see [Getting started](#getting-started)) with `:ns-prefix myapp.db`
+gives one namespace per table. Each has a `table` var and one var per column, with
+underscores turned into dashes:
+
+| Namespace | Vars |
+|---|---|
+| `myapp.db.users` | `table` `id` `email` `name` `age` `status` `manager-id` `created-at` |
+| `myapp.db.orders` | `table` `id` `user-id` `total` `status` `placed-at` |
+| `myapp.db.order-items` | `table` `order-id` `line-no` `product-id` `quantity` |
+| `myapp.db.products` | `table` `id` `sku` `name` `price` `tags` `attrs` |
+
+The examples in the tutorial and the cookbook assume these aliases:
+
+```clojure
+(require '[clooq.core :as q]
+         '[clooq.schema :as s]
+         '[next.jdbc :as jdbc]
+         '[myapp.db.users :as users]
+         '[myapp.db.orders :as orders]
+         '[myapp.db.order-items :as order-items]
+         '[myapp.db.products :as products])
+
+(def ds (jdbc/get-datasource {:dbtype "postgresql" :dbname "shop" :user "postgres"}))
+```
+
+### 1. Select and from
+
+`q/select` takes a vector of columns, then any number of clauses such as `q/from`.
+It returns a query: plain data, nothing is sent to the database yet. `q/execute!` runs it.
+
+```sql
+SELECT email, age FROM users ORDER BY id
+```
+
+```clojure
+(q/select [users/email users/age]
+          (q/from users/table)
+          (q/order-by users/id))
+```
+
+```clojure
+;; (q/format query) => ["SELECT users.email, users.age FROM users ORDER BY users.id ASC"]
+;; => [{:users/email "ann@x.io" :users/age 30}
+;;     {:users/email "bob@x.io" :users/age 25}
+;;     {:users/email "cid@x.io" :users/age 41}
+;;     {:users/email "dee@x.io" :users/age nil}
+;;     ... (5 rows in all)]
+```
+
+Three things to notice:
+- The columns are the generated vars. A typo like `users/emial` doesn't compile.
+- Rows are maps with **table-qualified keys** (`:users/email`), so columns of different
+  tables can't clash in a join. [Keys](#keys) shows the other styles.
+- `q/format` shows the SQL and the parameters without running anything. In the results
+  below, the first comment line is what `q/format` returns for that query, and the
+  rest is what `q/execute!` returns.
+
+To select every column, pass the table itself:
+
+```sql
+SELECT * FROM users
+```
+
+```clojure
+(q/select users/table (q/from users/table))
+```
+
+### 2. Filtering with where
+
+`q/where` takes any number of conditions and joins them with AND. The comparison functions
+are `q/=`, `q/not=`, `q/<`, `q/>`, `q/<=` and `q/>=`; combine them with `q/and`, `q/or` and `q/not`.
+
+```sql
+SELECT email FROM users WHERE status = 'active' AND age >= 21 ORDER BY id
+```
+
+```clojure
+(q/select [users/email]
+          (q/from users/table)
+          (q/where (q/= users/status "active") (q/>= users/age 21))
+          (q/order-by users/id))
+```
+
+```clojure
+;; (q/format query) => ["SELECT users.email FROM users WHERE (users.status = ?) AND (users.age >= ?) ORDER BY users.id ASC" "active" 21]
+;; => [{:users/email "ann@x.io"}
+;;     {:users/email "bob@x.io"}]
+```
+
+Here are the other conditions. They are all covered with SQL beside them in the
+[cookbook](#filtering-where):
+
+| SQL | clooq |
+|---|---|
+| `a IN (1, 2, 3)` / `a NOT IN (...)` | `(q/in a [1 2 3])` / `(q/not-in a [...])` |
+| `a BETWEEN 20 AND 35` | `(q/between a 20 35)` |
+| `a LIKE 'x%'` / `a ILIKE 'x%'` | `(q/like a "x%")` / `(q/ilike a "x%")` |
+| `a IS NULL` / `a IS NOT NULL` | `(q/is-null a)` / `(q/not-null a)` |
+| `a = b OR c = d` | `(q/or (q/= a b) (q/= c d))` |
+| `NOT (a = b)` | `(q/not (q/= a b))` |
+
+Because `q/where` drops `nil` conditions, optional filters are one line each:
+
+```sql
+SELECT email FROM users WHERE age >= 21 AND name LIKE 'A%' ORDER BY id
+```
+
+```clojure
+(let [search (fn [{:keys [min-age name-like]}]
+               (q/select [users/email] (q/from users/table)
+                         (q/where (when min-age (q/>= users/age min-age))
+                                  (when name-like (q/like users/name name-like)))
+                         (q/order-by users/id)))]
+  (search {:min-age 21 :name-like "A%"}))
+```
+
+```clojure
+(search {})   ;; no filters: no WHERE at all
+```
+
+### 3. Sorting, paging, distinct
+
+```sql
+SELECT email FROM users ORDER BY created_at DESC, id
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/order-by users/created-at :desc users/id))
+```
+
+```sql
+SELECT email FROM users ORDER BY id LIMIT 2 OFFSET 1
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/order-by users/id) (q/limit 2) (q/offset 1))
+```
+
+`q/select-distinct` is `SELECT DISTINCT`. The cookbook has [all of these](#selecting).
+
+### 4. Aggregates and grouping
+
+The aggregate functions are `q/count` (no argument for `COUNT(*)`), `q/count-distinct`,
+`q/sum`, `q/avg`, `q/min` and `q/max`. `q/as` names a result column, and the name becomes
+its key in the result.
+
+```sql
+SELECT status, COUNT(*) AS n FROM users GROUP BY status ORDER BY status
+```
+
+```clojure
+(q/select [users/status (q/as (q/count) :n)]
+          (q/from users/table)
+          (q/group-by users/status)
+          (q/order-by users/status))
+```
+
+```clojure
+;; (q/format query) => ["SELECT users.status, COUNT(*) AS n FROM users GROUP BY users.status ORDER BY users.status ASC"]
+;; => [{:users/status "active" :n 4}
+;;     {:users/status "blocked" :n 1}]
+```
+
+`q/having` filters groups; see the [cookbook](#aggregates-and-grouping).
+
+### 5. Joins
+
+`q/on-fk` builds the join condition from the foreign key between two tables, in either
+direction. Nothing is declared by hand: clooq read the foreign keys from the database.
+
+```sql
+SELECT u.email, o.total FROM users u JOIN orders o ON o.user_id = u.id ORDER BY o.id
+```
+
+```clojure
+(q/select [users/email orders/total]
+          (q/from users/table)
+          (q/join orders/table (q/on-fk orders/table users/table))
+          (q/order-by orders/id))
+```
+
+```clojure
+;; (q/format query) => ["SELECT users.email, orders.total FROM users INNER JOIN orders ON orders.user_id = users.id ORDER BY orders.id ASC"]
+;; => [{:users/email "ann@x.io" :orders/total 17.00M}
+;;     {:users/email "ann@x.io" :orders/total 199.00M}
+;;     {:users/email "bob@x.io" :orders/total 2.40M}
+;;     {:users/email "bob@x.io" :orders/total 35.00M}
+;;     ... (5 rows in all)]
+```
+
+`q/left-join`, `q/right-join` and `q/full-join` work the same way. A join can also take
+explicit conditions, which are joined with AND. This sums a user's orders, and keeps users
+without any:
+
+```sql
+SELECT u.email, SUM(o.total) AS spent
+FROM users u LEFT JOIN orders o ON o.user_id = u.id
+GROUP BY u.email ORDER BY u.email
+```
+
+```clojure
+(q/select [users/email (q/as (q/sum orders/total) :spent)]
+          (q/from users/table)
+          (q/left-join orders/table (q/on-fk orders/table users/table))
+          (q/group-by users/email)
+          (q/order-by users/email))
+```
+
+```clojure
+;; (q/format query) => ["SELECT users.email, SUM(orders.total) AS spent FROM users LEFT JOIN orders ON orders.user_id = users.id GROUP BY users.email ORDER BY users.email ASC"]
+;; => [{:users/email "ann@x.io" :spent 216.00M}
+;;     {:users/email "bob@x.io" :spent 37.40M}
+;;     {:users/email "cid@x.io" :spent 8.50M}
+;;     {:users/email "dee@x.io" :spent nil}
+;;     ... (5 rows in all)]
+```
+
+`spent` is `nil` for Dee and Eli, the users without orders. clooq knows an outer-join
+column can be NULL, and the inferred result schema says `[:maybe :clooq/decimal]`.
+See [joins in the cookbook](#joins), including three- and four-table joins and self joins.
+
+### 6. Changing data
+
+`q/insert-into`, `q/update` and `q/delete-from` take the same clauses. `q/returning`
+gives back columns of the changed rows. Without it, you get next.jdbc's update count.
+
+```sql
+INSERT INTO users (email, name, age) VALUES ('fay@x.io', 'Fay', 33) RETURNING id, status
+```
+
+```clojure
+(q/execute! ds (q/insert-into users/table {users/email "fay@x.io" users/name "Fay" users/age 33}
+                              (q/returning users/id users/status)))
+;; => [{:users/id 6 :users/status "active"}]
+```
+
+```sql
+UPDATE orders SET status = 'shipped' WHERE id = 3 RETURNING id, status
+```
+
+```clojure
+(q/execute! ds (q/update orders/table (q/set {orders/status "shipped"}) (q/where (q/= orders/id 3))
+                         (q/returning orders/id orders/status)))
+;; => [{:orders/id 3 :orders/status "shipped"}]
+```
+
+```sql
+DELETE FROM order_items WHERE order_id = 5
+```
+
+```clojure
+(q/delete-from order-items/table (q/where (q/= order-items/order-id 5)))
+```
+
+Values are encoded by the column's type, so you write Clojure data: a vector for an
+array column, a map for `jsonb`, a string for an enum label. See
+[the database boundary](#the-database-boundary).
+
+```sql
+INSERT INTO products (sku, name, price, tags, attrs)
+VALUES ('CUP-1', 'Cup', 4.00, ARRAY['kitchen'], '{"color": "white"}')
+```
+
+```clojure
+(q/insert-into products/table {products/sku "CUP-1" products/name "Cup" products/price 4.00M
+                               products/tags ["kitchen"]
+                               products/attrs {:color "white"}})
+```
+
+Upserts, multi-row inserts and the rest are in the cookbook:
+[insert](#insert), [update](#update), [delete](#delete).
+
+### 7. Parameters and prepared queries
+
+`q/param` marks a named parameter. A prepared query is validated, coerced and rendered
+once, then reused with different values.
+
+```sql
+SELECT email FROM users WHERE age >= 20 ORDER BY id LIMIT 2
+```
+
+```clojure
+(q/prepare (q/select [users/email] (q/from users/table)
+                     (q/where (q/>= users/age (q/param :min)))
+                     (q/order-by users/id)
+                     (q/limit (q/param :n))))
+```
+
+```clojure
+;; (:sql prepared) => "SELECT users.email FROM users WHERE users.age >= ? ORDER BY users.id ASC LIMIT ?"
+;; => [{:users/email "ann@x.io"}
+;;     {:users/email "bob@x.io"}]
+```
+
+`q/execute-one!` is like `q/execute!` but returns the first row, or `nil`:
+
+```clojure
+(q/execute-one! ds (q/select [users/email] (q/from users/table) (q/where (q/= users/id 2))))
+;; => {:users/email "bob@x.io"}
+```
+
+### 8. Transactions
+
+`ds` can be a next.jdbc transaction. Everything runs in it, and an exception rolls it back.
+
+```clojure
+(jdbc/with-transaction [tx ds]
+  (q/execute! tx (q/insert-into users/table {users/email "fay@x.io" users/name "Fay"}))
+  (q/execute! tx (q/update orders/table (q/set {orders/status "paid"}) (q/where (q/= orders/id 3))))
+  (q/execute-one! tx (q/select [(q/count)] (q/from users/table))))
+;; => {:count 6}
+```
+
+Mistakes in values are caught when a statement is built, so build your queries before you
+open the transaction if you want them reported before any statement runs.
+
+### 9. Related rows
+
+`q/with` fetches rows related through foreign keys, nested as deep as you like, with **one
+extra query per relation**, never one per row:
+
+```clojure
+(q/execute! ds
+  (q/select [users/email]
+            (q/from users/table)
+            (q/where (q/in users/id [1 2]))
+            (q/order-by users/id)
+            (q/with orders/table
+                    {:query (q/query (q/select [orders/id orders/total]) (q/order-by orders/id))
+                     :with  [(q/with order-items/table
+                                     {:query (q/select [order-items/product-id order-items/quantity])})]})))
+;; => [{:users/email "ann@x.io"
+;;      :users/orders [{:orders/id 1 :orders/total 17.00M
+;;                      :orders/order_items [{:order_items/product_id 1 :order_items/quantity 2}]}
+;;                     {:orders/id 2 :orders/total 199.00M
+;;                      :orders/order_items [{:order_items/product_id 3 :order_items/quantity 1}]}]}
+;;     {:users/email "bob@x.io"
+;;      :users/orders [{:orders/id 3 :orders/total 2.40M
+;;                      :orders/order_items [{:order_items/product_id 2 :order_items/quantity 2}]}
+;;                     {:orders/id 4 :orders/total 35.00M
+;;                      :orders/order_items [{:order_items/product_id 4 :order_items/quantity 1}]}]}]
+;; 3 queries in total, however many users and orders there are.
+```
+
+[Related rows](#related-rows-qwith) covers belongs-to, several foreign keys to one
+table, and limits.
+
+### 10. When something is wrong
+
+This is what clooq is for. These mistakes are reported with a clear message **before** the
+query reaches the database. The DSL functions throw as soon as you call them:
+
+```clojure
+(q/= users/id "42")
+;; throws: Type mismatch in [:= :users.id "42"]: users.id is bigint (numeric), but "42" is text
+
+(q/insert-into users/table {users/age 30})
+;; throws: INSERT into users is missing required (NOT NULL, no default) columns: email, name
+
+(q/insert-into users/table {users/email (apply str (repeat 300 "x")) users/name "X"})
+;; throws: Value too long for users.email varchar(255): 300 characters
+
+(q/insert-into users/table {users/email "z@x.io" users/name nil})
+;; throws: Cannot assign NULL to NOT NULL column users.name
+
+(q/= orders/status "cancelled")
+;; throws: Invalid value "cancelled" for enum column orders.status; allowed: new, paid, shipped
+
+(q/= users/age nil)
+;; throws: Comparison with NULL in [:= :users.age nil] is never true in SQL; use (q/is-null x) or (q/not-null x)
+
+(q/format (q/select [orders/total] (q/from users/table)))
+;; throws: Column orders.total is used, but orders is not in FROM/JOIN (in scope: users)
+
+(q/select [users/emial] (q/from users/table))
+;; does not compile: No such var: users/emial
+```
+
+Each exception carries the problems as data in `ex-data` (`:clooq/error`, `:message`, and
+details). For query maps, including hand-written HoneySQL maps that use the generated
+vars, `q/validate` returns the same problems as data without throwing:
+
+```clojure
+(q/validate {:select [users/id] :from [users/table] :where [:= users/id "42"]})
+;; => [{:clooq/error :type-mismatch
+;;      :message "Type mismatch in [:= :users.id \"42\"]: users.id is bigint (numeric), but \"42\" is text"
+;;      ...}]
+```
+
+The same applies to changes in the database. After a migration, regenerate and the
+compiler shows you every place that used a column that is gone; in CI the
+[drift check](#how-the-check-works) fails the build when the code and the database disagree.
+
+### Where to go next
+
+- **Looking for a specific query?** The [cookbook](#sql-to-clooq-cookbook).
+- **Want to know what each step does?** [How clooq works](#how-clooq-works) and [Steps](#steps).
+- **Already have HoneySQL queries?** [Two styles, one validator](#two-styles-one-validator),
+  and [adopting it gradually](#adopting-it-gradually).
+- **API payloads, OpenAPI, test data?** [Malli](#malli).
+- **CI?** [How the check works](#how-the-check-works).
+
+## SQL to clooq cookbook
+
+Each entry shows the SQL you would write, then the clooq query that does the same. All of
+them were run against PostgreSQL and checked to return the same rows as the SQL (writes
+were checked by comparing the tables afterwards). They use the
+[example database](#the-example-database) and the aliases from the [tutorial](#tutorial-your-first-queries).
+
+How to read them:
+- `q/execute!` runs any of these queries. `q/format` shows the SQL and parameters instead.
+- Table-qualified column names are rendered for you (`users.email`).
+- Values become parameters (`?`), and are encoded by the column type.
+- The `FROM` clause is always written explicitly with `q/from`. `q/select` takes the columns first.
+- Clauses can come in any order; `q/select`, `q/update` and the others merge them.
+
+Jump to: [Selecting](#selecting) · [Filtering](#filtering-where) ·
+[Expressions and functions](#expressions-and-functions) ·
+[Aggregates](#aggregates-and-grouping) · [Joins](#joins) ·
+[Subqueries and CTEs](#subqueries-and-ctes) · [Set operations](#set-operations) ·
+[Window functions and PostgreSQL features](#window-functions-and-postgresql-features) ·
+[Parameters](#parameters) · [Insert](#insert) · [Update](#update) · [Delete](#delete) ·
+[What clooq rejects](#what-clooq-rejects) · [Where the DSL ends](#where-the-dsl-ends)
+
+
+### Selecting
+
+Columns, aliases, ordering and paging.
+
+**Every column: pass the table**
+
+```sql
+SELECT * FROM users
+```
+
+```clojure
+(q/select users/table (q/from users/table))
+```
+
+**Some columns**
+
+```sql
+SELECT email, age FROM users
+```
+
+```clojure
+(q/select [users/email users/age] (q/from users/table))
+```
+
+**Column alias**
+
+```sql
+SELECT email AS login FROM users
+```
+
+```clojure
+(q/select [(q/as users/email :login)] (q/from users/table))
+```
+
+**DISTINCT**
+
+```sql
+SELECT DISTINCT status FROM users
+```
+
+```clojure
+(q/select-distinct [users/status] (q/from users/table))
+```
+
+**ORDER BY, several keys and directions**
+
+```sql
+SELECT email FROM users ORDER BY created_at DESC, id
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/order-by users/created-at :desc users/id))
+```
+
+**LIMIT and OFFSET**
+
+```sql
+SELECT email FROM users ORDER BY id LIMIT 2 OFFSET 1
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/order-by users/id) (q/limit 2) (q/offset 1))
+```
+
+### Filtering (WHERE)
+
+Several conditions in `q/where` are joined with AND; `nil` conditions are dropped.
+
+**Equality**
+
+```sql
+SELECT email FROM users WHERE status = 'active'
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/= users/status "active")))
+```
+
+**Not equal**
+
+```sql
+SELECT email FROM users WHERE status <> 'active'
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/not= users/status "active")))
+```
+
+**AND (several conditions in one `q/where`)**
+
+```sql
+SELECT email FROM users WHERE status = 'active' AND age >= 21
+```
+
+```clojure
+(q/select [users/email] (q/from users/table)
+          (q/where (q/= users/status "active") (q/>= users/age 21)))
+```
+
+**OR**
+
+```sql
+SELECT email FROM users WHERE age < 21 OR status = 'blocked'
+```
+
+```clojure
+(q/select [users/email] (q/from users/table)
+          (q/where (q/or (q/< users/age 21) (q/= users/status "blocked"))))
+```
+
+**NOT, with AND and OR**
+
+```sql
+SELECT email FROM users WHERE NOT (status = 'blocked') AND (age < 21 OR age > 28)
+```
+
+```clojure
+(q/select [users/email] (q/from users/table)
+          (q/where (q/not (q/= users/status "blocked"))
+                   (q/or (q/< users/age 21) (q/> users/age 28))))
+```
+
+**IN a list**
+
+```sql
+SELECT email FROM users WHERE id IN (1, 2, 3)
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/in users/id [1 2 3])))
+```
+
+**NOT IN a list**
+
+```sql
+SELECT email FROM users WHERE id NOT IN (1, 2, 3)
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/not-in users/id [1 2 3])))
+```
+
+**BETWEEN**
+
+```sql
+SELECT email FROM users WHERE age BETWEEN 20 AND 35
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/between users/age 20 35)))
+```
+
+**LIKE**
+
+```sql
+SELECT email FROM users WHERE email LIKE '%@x.io'
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/like users/email "%@x.io")))
+```
+
+**ILIKE**
+
+```sql
+SELECT email FROM users WHERE name ILIKE 'a%'
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/ilike users/name "a%")))
+```
+
+**IS NULL**
+
+```sql
+SELECT email FROM users WHERE age IS NULL
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/is-null users/age)))
+```
+
+**IS NOT NULL**
+
+```sql
+SELECT email FROM users WHERE age IS NOT NULL
+```
+
+```clojure
+(q/select [users/email] (q/from users/table) (q/where (q/not-null users/age)))
+```
+
+**Timestamps: pass an `Instant`**
+
+```sql
+SELECT email FROM users WHERE created_at >= TIMESTAMPTZ '2026-03-01T00:00:00Z'
+```
+
+```clojure
+(q/select [users/email] (q/from users/table)
+          (q/where (q/>= users/created-at (java.time.Instant/parse "2026-03-01T00:00:00Z"))))
+```
+
+**Enum columns: pass the labels as strings; clooq adds the cast**
+
+```sql
+SELECT id, total FROM orders WHERE status IN ('new', 'paid')
+```
+
+```clojure
+(q/select [orders/id orders/total] (q/from orders/table)
+          (q/where (q/in orders/status ["new" "paid"])))
+```
+
+**Optional filters: `nil` conditions disappear**
+
+```sql
+SELECT email FROM users WHERE age >= 21 AND name LIKE 'A%' ORDER BY id
+```
+
+```clojure
+(let [search (fn [{:keys [min-age name-like]}]
+               (q/select [users/email] (q/from users/table)
+                         (q/where (when min-age (q/>= users/age min-age))
+                                  (when name-like (q/like users/name name-like)))
+                         (q/order-by users/id)))]
+  (search {:min-age 21 :name-like "A%"}))
+```
+
+**The same function with no filters: no WHERE**
+
+```sql
+SELECT email FROM users ORDER BY id
+```
+
+```clojure
+(let [search (fn [{:keys [min-age name-like]}]
+               (q/select [users/email] (q/from users/table)
+                         (q/where (when min-age (q/>= users/age min-age))
+                                  (when name-like (q/like users/name name-like)))
+                         (q/order-by users/id)))]
+  (search {}))
+```
+
+### Expressions and functions
+
+Anything HoneySQL can write is allowed in a selection; `q/call` calls a SQL function, a vector is an expression.
+
+**COALESCE**
+
+```sql
+SELECT COALESCE(age, 0) AS age FROM users
+```
+
+```clojure
+(q/select [(q/as (q/coalesce users/age 0) :age)] (q/from users/table))
+```
+
+**SQL functions with `q/call`**
+
+```sql
+SELECT lower(email) AS email, upper(name) AS shout, length(name) AS len FROM users
+```
+
+```clojure
+(q/select [(q/as (q/call :lower users/email) :email)
+           (q/as (q/call :upper users/name) :shout)
+           (q/as (q/call :length users/name) :len)]
+          (q/from users/table))
+```
+
+**Arithmetic: a HoneySQL vector**
+
+```sql
+SELECT id, age + 1 AS next_age FROM users
+```
+
+```clojure
+(q/select [users/id (q/as [:+ users/age 1] :next_age)] (q/from users/table))
+```
+
+**CASE WHEN**
+
+```sql
+SELECT email, CASE WHEN age >= 21 THEN 'adult' ELSE 'minor' END AS kind FROM users
+```
+
+```clojure
+(q/select [users/email
+           (q/as [:case (q/>= users/age 21) "adult" :else "minor"] :kind)]
+          (q/from users/table))
+```
+
+**String concatenation**
+
+```sql
+SELECT name || ' <' || email || '>' AS label FROM users
+```
+
+```clojure
+(q/select [(q/as [:|| users/name " <" users/email ">"] :label)] (q/from users/table))
+```
+
+**CAST**
+
+```sql
+SELECT CAST(age AS text) AS age_text FROM users
+```
+
+```clojure
+(q/select [(q/as [:cast users/age :text] :age_text)] (q/from users/table))
+```
+
+**Arithmetic on an aggregate**
+
+```sql
+SELECT SUM(total) * 2 AS double_total FROM orders
+```
+
+```clojure
+(q/select [(q/as [:* (q/sum orders/total) 2] :double_total)] (q/from orders/table))
+```
+
+**Array operators: `q/raw` for SQL clooq has no function for**
+
+```sql
+SELECT sku FROM products WHERE tags @> ARRAY['office']
+```
+
+```clojure
+(q/select [products/sku] (q/from products/table)
+          (q/where [:raw "products.tags @> ARRAY['office']"]))
+```
+
+**JSON operators: `q/raw`**
+
+```sql
+SELECT sku, attrs->>'color' AS color FROM products WHERE attrs->>'color' = 'red'
+```
+
+```clojure
+(q/select [products/sku (q/as (q/raw "products.attrs->>'color'") :color)]
+          (q/from products/table)
+          (q/where (q/= (q/raw "products.attrs->>'color'") "red")))
+```
+
+### Aggregates and grouping
+
+Aggregate calls are `q/count`, `q/count-distinct`, `q/sum`, `q/avg`, `q/min`, `q/max`.
+
+**COUNT(*)**
+
+```sql
+SELECT COUNT(*) FROM users
+```
+
+```clojure
+(q/select [(q/count)] (q/from users/table))
+```
+
+**COUNT(column) and COUNT(DISTINCT ...)**
+
+```sql
+SELECT COUNT(age) AS with_age, COUNT(DISTINCT status) AS statuses FROM users
+```
+
+```clojure
+(q/select [(q/as (q/count users/age) :with_age)
+           (q/as (q/count-distinct users/status) :statuses)]
+          (q/from users/table))
+```
+
+**MIN, MAX, AVG, SUM**
+
+```sql
+SELECT MIN(age) AS youngest, MAX(age) AS oldest, AVG(age) AS mean, SUM(age) AS total FROM users
+```
+
+```clojure
+(q/select [(q/as (q/min users/age) :youngest)
+           (q/as (q/max users/age) :oldest)
+           (q/as (q/avg users/age) :mean)
+           (q/as (q/sum users/age) :total)]
+          (q/from users/table))
+```
+
+**GROUP BY**
+
+```sql
+SELECT status, COUNT(*) AS n FROM users GROUP BY status
+```
+
+```clojure
+(q/select [users/status (q/as (q/count) :n)] (q/from users/table) (q/group-by users/status))
+```
+
+**GROUP BY with HAVING**
+
+```sql
+SELECT user_id, SUM(total) AS spent FROM orders GROUP BY user_id HAVING SUM(total) > 20
+```
+
+```clojure
+(q/select [orders/user-id (q/as (q/sum orders/total) :spent)]
+          (q/from orders/table)
+          (q/group-by orders/user-id)
+          (q/having (q/> (q/sum orders/total) 20)))
+```
+
+### Joins
+
+`q/on-fk` builds the join condition from a foreign key (pass the key name if there are several between two tables).
+
+**INNER JOIN on a foreign key**
+
+```sql
+SELECT u.email, o.total FROM users u JOIN orders o ON o.user_id = u.id
+```
+
+```clojure
+(q/select [users/email orders/total]
+          (q/from users/table)
+          (q/join orders/table (q/on-fk orders/table users/table)))
+```
+
+**INNER JOIN with explicit conditions (joined with AND)**
+
+```sql
+SELECT u.email, o.total FROM users u JOIN orders o ON o.user_id = u.id AND o.total > 10
+```
+
+```clojure
+(q/select [users/email orders/total]
+          (q/from users/table)
+          (q/join orders/table (q/= orders/user-id users/id) (q/> orders/total 10)))
+```
+
+**LEFT JOIN**
+
+```sql
+SELECT u.email, o.total FROM users u LEFT JOIN orders o ON o.user_id = u.id
+```
+
+```clojure
+(q/select [users/email orders/total]
+          (q/from users/table)
+          (q/left-join orders/table (q/on-fk orders/table users/table)))
+```
+
+**LEFT JOIN ... IS NULL: rows without a match**
+
+```sql
+SELECT u.email FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE o.id IS NULL
+```
+
+```clojure
+(q/select [users/email]
+          (q/from users/table)
+          (q/left-join orders/table (q/on-fk orders/table users/table))
+          (q/where (q/is-null orders/id)))
+```
+
+**LEFT JOIN with an extra condition in ON**
+
+```sql
+SELECT u.email, o.total FROM users u LEFT JOIN orders o ON o.user_id = u.id AND o.status = 'paid'
+```
+
+```clojure
+(q/select [users/email orders/total]
+          (q/from users/table)
+          (q/left-join orders/table
+                       (q/on-fk orders/table users/table)
+                       (q/= orders/status "paid")))
+```
+
+**RIGHT JOIN**
+
+```sql
+SELECT u.email, o.total FROM users u RIGHT JOIN orders o ON o.user_id = u.id
+```
+
+```clojure
+(q/select [users/email orders/total]
+          (q/from users/table)
+          (q/right-join orders/table (q/on-fk orders/table users/table)))
+```
+
+**FULL JOIN**
+
+```sql
+SELECT u.email, o.total FROM users u FULL JOIN orders o ON o.user_id = u.id
+```
+
+```clojure
+(q/select [users/email orders/total]
+          (q/from users/table)
+          (q/full-join orders/table (q/on-fk orders/table users/table)))
+```
+
+**CROSS JOIN: HoneySQL data in the query**
+
+```sql
+SELECT u.id AS user_id, p.id AS product_id FROM users u CROSS JOIN products p
+```
+
+```clojure
+(q/select [(q/as users/id :user_id) (q/as products/id :product_id)]
+          (q/from users/table)
+          {:cross-join [products/table]})
+```
+
+**Four tables**
+
+```sql
+SELECT u.email, p.name, i.quantity
+FROM users u
+JOIN orders o ON o.user_id = u.id
+JOIN order_items i ON i.order_id = o.id
+JOIN products p ON p.id = i.product_id
+WHERE o.status = 'paid'
+```
+
+```clojure
+(q/select [users/email products/name order-items/quantity]
+          (q/from users/table)
+          (q/join orders/table (q/on-fk orders/table users/table))
+          (q/join order-items/table (q/on-fk order-items/table orders/table))
+          (q/join products/table (q/on-fk order-items/table products/table))
+          (q/where (q/= orders/status "paid")))
+```
+
+**Join, aggregate, group**
+
+```sql
+SELECT u.email, SUM(o.total) AS spent
+FROM users u LEFT JOIN orders o ON o.user_id = u.id
+GROUP BY u.email
+```
+
+```clojure
+(q/select [users/email (q/as (q/sum orders/total) :spent)]
+          (q/from users/table)
+          (q/left-join orders/table (q/on-fk orders/table users/table))
+          (q/group-by users/email))
+```
+
+**All columns of a table plus an aggregate**
+
+```sql
+SELECT u.*, COUNT(o.id) AS n FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.id
+```
+
+```clojure
+(q/select [users/table (q/as (q/count orders/id) :n)]
+          (q/from users/table)
+          (q/left-join orders/table (q/on-fk orders/table users/table))
+          (q/group-by users/id))
+```
+
+**Self join: `s/aliased` and `s/of`**
+
+```sql
+SELECT e.email, m.email AS manager FROM users e JOIN users m ON e.manager_id = m.id
+```
+
+```clojure
+(let [e (s/aliased users/table :e)
+      m (s/aliased users/table :m)]
+  (q/select [(s/of e users/email) (q/as (s/of m users/email) :manager)]
+            (q/from e)
+            (q/join m (q/on-fk e m))))
+```
+
+### Subqueries and CTEs
+
+A query is a value, so it can be an argument: in `q/in`, `q/exists`, a selection or `q/from`.
+
+**IN (subquery)**
+
+```sql
+SELECT email FROM users WHERE id IN (SELECT user_id FROM orders WHERE total > 100)
+```
+
+```clojure
+(q/select [users/email] (q/from users/table)
+          (q/where (q/in users/id
+                         (q/select [orders/user-id] (q/from orders/table)
+                                   (q/where (q/> orders/total 100))))))
+```
+
+**EXISTS (correlated)**
+
+```sql
+SELECT u.email FROM users u
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.status = 'paid')
+```
+
+```clojure
+(q/select [users/email] (q/from users/table)
+          (q/where (q/exists (q/select [1] (q/from orders/table)
+                                       (q/where (q/= orders/user-id users/id)
+                                                (q/= orders/status "paid"))))))
+```
+
+**NOT EXISTS**
+
+```sql
+SELECT u.email FROM users u
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)
+```
+
+```clojure
+(q/select [users/email] (q/from users/table)
+          (q/where (q/not (q/exists (q/select [1] (q/from orders/table)
+                                              (q/where (q/= orders/user-id users/id)))))))
+```
+
+**Scalar subquery in the selection**
+
+```sql
+SELECT u.email, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS order_count FROM users u
+```
+
+```clojure
+(q/select [users/email
+           (q/as (q/select [(q/count)] (q/from orders/table)
+                           (q/where (q/= orders/user-id users/id)))
+                 :order_count)]
+          (q/from users/table))
+```
+
+**Subquery in FROM (plain keywords for the derived columns)**
+
+```sql
+SELECT t.user_id, t.spent FROM (SELECT user_id, SUM(total) AS spent FROM orders GROUP BY user_id) t WHERE t.spent > 20
+```
+
+```clojure
+(q/select [:t.user_id :t.spent]
+          (q/from [(q/select [orders/user-id (q/as (q/sum orders/total) :spent)]
+                             (q/from orders/table) (q/group-by orders/user-id))
+                   :t])
+          (q/where [:> :t.spent 20]))
+```
+
+**WITH (common table expression)**
+
+```sql
+WITH spenders AS (SELECT user_id, SUM(total) AS spent FROM orders GROUP BY user_id)
+SELECT u.email, spenders.spent FROM users u JOIN spenders ON spenders.user_id = u.id
+```
+
+```clojure
+(q/select [users/email :spenders.spent]
+          (q/with-cte :spenders
+            (q/select [orders/user-id (q/as (q/sum orders/total) :spent)]
+                      (q/from orders/table) (q/group-by orders/user-id)))
+          (q/from users/table)
+          (q/join :spenders [:= :spenders.user_id users/id]))
+```
+
+### Set operations
+
+Not in the DSL: write them as HoneySQL data, with clooq queries inside. `q/execute!` accepts them.
+
+**UNION**
+
+```sql
+SELECT email FROM users WHERE status = 'blocked' UNION SELECT email FROM users WHERE age < 21
+```
+
+```clojure
+{:union [(q/select [users/email] (q/from users/table) (q/where (q/= users/status "blocked")))
+         (q/select [users/email] (q/from users/table) (q/where (q/< users/age 21)))]}
+```
+
+**UNION ALL**
+
+```sql
+SELECT id FROM users UNION ALL SELECT user_id FROM orders
+```
+
+```clojure
+{:union-all [(q/select [users/id] (q/from users/table))
+             (q/select [orders/user-id] (q/from orders/table))]}
+```
+
+**INTERSECT**
+
+```sql
+SELECT id FROM users INTERSECT SELECT user_id FROM orders
+```
+
+```clojure
+{:intersect [(q/select [users/id] (q/from users/table))
+             (q/select [orders/user-id] (q/from orders/table))]}
+```
+
+**EXCEPT**
+
+```sql
+SELECT id FROM users EXCEPT SELECT user_id FROM orders
+```
+
+```clojure
+{:except [(q/select [users/id] (q/from users/table))
+          (q/select [orders/user-id] (q/from orders/table))]}
+```
+
+### Window functions and PostgreSQL features
+
+Also HoneySQL data. Note the `:over` form: a vector of `[expression window alias]`.
+
+**ROW_NUMBER() OVER (PARTITION BY ...)**
+
+```sql
+SELECT user_id, id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY placed_at DESC) AS rn FROM orders
+```
+
+```clojure
+(q/select [orders/user-id orders/id
+           [:over [[:row_number] {:partition-by [orders/user-id]
+                                  :order-by [[orders/placed-at :desc]]} :rn]]]
+          (q/from orders/table))
+```
+
+**DISTINCT ON**
+
+```sql
+SELECT DISTINCT ON (user_id) user_id, id, total FROM orders ORDER BY user_id, placed_at DESC
+```
+
+```clojure
+(q/query {:select-distinct-on [[orders/user-id] orders/user-id orders/id orders/total]}
+         (q/from orders/table)
+         (q/order-by orders/user-id (q/raw "placed_at") :desc))
+```
+
+**FOR UPDATE**
+
+```sql
+SELECT id FROM users WHERE id = 1 FOR UPDATE
+```
+
+```clojure
+(q/select [users/id] (q/from users/table) (q/where (q/= users/id 1)) {:for [:update]})
+```
+
+### Parameters
+
+`q/param` names a value that is supplied when the query runs. Use `q/prepare` to validate and render once.
+
+**One named parameter**
+
+```sql
+SELECT email FROM users WHERE id = 2
+```
+
+```clojure
+(q/prepare (q/select [users/email] (q/from users/table) (q/where (q/= users/id (q/param :id)))))
+```
+
+**Several parameters, including LIMIT**
+
+```sql
+SELECT email FROM users WHERE age >= 20 ORDER BY id LIMIT 2
+```
+
+```clojure
+(q/prepare (q/select [users/email] (q/from users/table)
+                     (q/where (q/>= users/age (q/param :min)))
+                     (q/order-by users/id)
+                     (q/limit (q/param :n))))
+```
+
+### Insert
+
+Rows are maps from column to value. A vector of maps inserts several rows. Missing columns use their defaults.
+
+**One row**
+
+```sql
+INSERT INTO users (email, name) VALUES ('fay@x.io', 'Fay')
+```
+
+```clojure
+(q/insert-into users/table {users/email "fay@x.io" users/name "Fay"})
+```
+
+**RETURNING**
+
+```sql
+INSERT INTO users (email, name, age) VALUES ('fay@x.io', 'Fay', 33) RETURNING id, status
+```
+
+```clojure
+(q/insert-into users/table {users/email "fay@x.io" users/name "Fay" users/age 33}
+               (q/returning users/id users/status))
+```
+
+**Several rows in one statement**
+
+```sql
+INSERT INTO users (email, name) VALUES ('fay@x.io', 'Fay'), ('gus@x.io', 'Gus')
+```
+
+```clojure
+(q/insert-into users/table [{users/email "fay@x.io" users/name "Fay"}
+                            {users/email "gus@x.io" users/name "Gus"}])
+```
+
+**Enum column: the label as a string**
+
+```sql
+INSERT INTO orders (user_id, total, status) VALUES (2, 10.00, 'paid')
+```
+
+```clojure
+(q/insert-into orders/table {orders/user-id 2 orders/total 10.00M orders/status "paid"})
+```
+
+**Array and jsonb columns: vector and map**
+
+```sql
+INSERT INTO products (sku, name, price, tags, attrs)
+VALUES ('CUP-1', 'Cup', 4.00, ARRAY['kitchen'], '{"color": "white"}')
+```
+
+```clojure
+(q/insert-into products/table {products/sku "CUP-1" products/name "Cup" products/price 4.00M
+                               products/tags ["kitchen"]
+                               products/attrs {:color "white"}})
+```
+
+**INSERT ... SELECT: HoneySQL data; the column list uses plain keywords**
+
+```sql
+INSERT INTO users (email, name) SELECT sku || '@shop.io', name FROM products WHERE price < 10
+```
+
+```clojure
+(q/query {:insert-into [[users/table [:email :name]]
+                        (q/select [(q/as [:|| products/sku "@shop.io"] :email) products/name]
+                                  (q/from products/table)
+                                  (q/where (q/< products/price 10)))]})
+```
+
+**ON CONFLICT DO NOTHING**
+
+```sql
+INSERT INTO users (email, name) VALUES ('ann@x.io', 'Another Ann') ON CONFLICT (email) DO NOTHING
+```
+
+```clojure
+(q/insert-into users/table {users/email "ann@x.io" users/name "Another Ann"}
+               (q/on-conflict users/email) (q/do-nothing))
+```
+
+**ON CONFLICT DO UPDATE (sets the columns from the new row)**
+
+```sql
+INSERT INTO users (email, name, age) VALUES ('ann@x.io', 'Ann', 31)
+ON CONFLICT (email) DO UPDATE SET age = EXCLUDED.age
+```
+
+```clojure
+(q/insert-into users/table {users/email "ann@x.io" users/name "Ann" users/age 31}
+               (q/on-conflict users/email) (q/do-update-set users/age))
+```
+
+### Update
+
+`q/set` takes a map of column to value or expression. Without `q/where`, every row is updated.
+
+**One column**
+
+```sql
+UPDATE users SET status = 'blocked' WHERE id = 2
+```
+
+```clojure
+(q/update users/table (q/set {users/status "blocked"}) (q/where (q/= users/id 2)))
+```
+
+**Several columns**
+
+```sql
+UPDATE users SET status = 'blocked', age = 26 WHERE email = 'bob@x.io'
+```
+
+```clojure
+(q/update users/table
+          (q/set {users/status "blocked" users/age 26})
+          (q/where (q/= users/email "bob@x.io")))
+```
+
+**Expression: `age = age + 1`**
+
+```sql
+UPDATE users SET age = age + 1 WHERE age IS NOT NULL
+```
+
+```clojure
+(q/update users/table (q/set {users/age [:+ users/age 1]}) (q/where (q/not-null users/age)))
+```
+
+**RETURNING**
+
+```sql
+UPDATE orders SET status = 'shipped' WHERE id = 3 RETURNING id, status
+```
+
+```clojure
+(q/update orders/table (q/set {orders/status "shipped"}) (q/where (q/= orders/id 3))
+          (q/returning orders/id orders/status))
+```
+
+**Array function**
+
+```sql
+UPDATE products SET tags = array_append(tags, 'sale') WHERE sku = 'PEN-1'
+```
+
+```clojure
+(q/update products/table
+          (q/set {products/tags [:array_append products/tags "sale"]})
+          (q/where (q/= products/sku "PEN-1")))
+```
+
+**WHERE ... IN (subquery)**
+
+```sql
+UPDATE orders SET status = 'paid' WHERE user_id IN (SELECT id FROM users WHERE status = 'blocked')
+```
+
+```clojure
+(q/update orders/table
+          (q/set {orders/status "paid"})
+          (q/where (q/in orders/user-id
+                         (q/select [users/id] (q/from users/table)
+                                   (q/where (q/= users/status "blocked"))))))
+```
+
+**UPDATE ... FROM: `{:from [...]}` as a fragment**
+
+```sql
+UPDATE orders SET status = 'paid' FROM users WHERE orders.user_id = users.id AND users.status = 'blocked'
+```
+
+```clojure
+(q/update orders/table
+          (q/set {orders/status "paid"})
+          {:from [users/table]}
+          (q/where (q/= orders/user-id users/id) (q/= users/status "blocked")))
+```
+
+### Delete
+
+**DELETE with a condition**
+
+```sql
+DELETE FROM order_items WHERE order_id = 5
+```
+
+```clojure
+(q/delete-from order-items/table (q/where (q/= order-items/order-id 5)))
+```
+
+**RETURNING**
+
+```sql
+DELETE FROM order_items WHERE quantity > 1 RETURNING order_id, line_no
+```
+
+```clojure
+(q/delete-from order-items/table (q/where (q/> order-items/quantity 1))
+               (q/returning order-items/order-id order-items/line-no))
+```
+
+**DELETE ... USING: `{:using [...]}` as a fragment**
+
+```sql
+DELETE FROM order_items USING orders WHERE order_items.order_id = orders.id AND orders.status = 'new'
+```
+
+```clojure
+(q/delete-from order-items/table
+               {:using [orders/table]}
+               (q/where (q/= order-items/order-id orders/id) (q/= orders/status "new")))
+```
+
+### What clooq rejects
+
+These are the same mistakes, one per line. They throw when you build or format the
+query, so they never reach the database. See also [the tutorial](#10-when-something-is-wrong).
+
+| You write | clooq says |
+|---|---|
+| `(q/= users/id "42")` | `Type mismatch in [:= :users.id "42"]: users.id is bigint (numeric), but "42" is text` |
+| `(q/insert-into users/table {users/age 30})` | `INSERT into users is missing required (NOT NULL, no default) columns: email, name` |
+| `(q/insert-into users/table {users/email <300 chars> users/name "X"})` | `Value too long for users.email varchar(255): 300 characters` |
+| `(q/insert-into users/table {users/email "z@x.io" users/name nil})` | `Cannot assign NULL to NOT NULL column users.name` |
+| `(q/= orders/status "cancelled")` | `Invalid value "cancelled" for enum column orders.status; allowed: new, paid, shipped` |
+| `(q/= users/age nil)` | `Comparison with NULL in [:= :users.age nil] is never true in SQL; use (q/is-null x) or (q/not-null x)` |
+| `(q/format (q/select [orders/total] (q/from users/table)))` | `Column orders.total is used, but orders is not in FROM/JOIN (in scope: users)` |
+| `(q/select [users/emial] ...)` | compile error: `No such var: users/emial` |
+
+
+### Where the DSL ends
+
+clooq's functions build HoneySQL maps, so anything HoneySQL can render works, and you can
+mix both. Know what is checked:
+- **Checked:** the clooq vars you use, wherever they appear (even inside a plain
+  vector): that the column exists, and that its table is in `FROM`/`JOIN`. Also comparisons
+  (`q/=`, or a hand-written `[:= users/id "42"]`), assignment values (`q/set`, inserts):
+  types, NULLs, enum labels, lengths and required columns.
+- **Not checked:** plain keywords (`:nonexistent` renders as written), `q/raw` SQL, and the
+  types inside arithmetic or function expressions (`[:+ users/age "x"]` renders). HoneySQL
+  renders those, and the database is the one to complain.
+- **No function in `clooq.core` (yet), so write HoneySQL data:** `UNION`/`INTERSECT`/`EXCEPT`,
+  window functions (`:over`), `DISTINCT ON`, `FOR UPDATE`, `CROSS JOIN`, `UPDATE ... FROM`,
+  `DELETE ... USING`, and `INSERT ... SELECT`. The examples above show each one.
+- **JSON operators:** `->`, `->>` and `@>` have to go through `q/raw`: this HoneySQL version
+  renders `[:->> a b]` as a function call, not as an operator.
+- **PostgreSQL only.** `RETURNING`, `ON CONFLICT`, casts and `ILIKE` are PostgreSQL syntax.
+
+## How clooq works
+
+![How clooq works](docs/architecture.svg)
+
+1. **Build time.** The live database is introspected into a snapshot
+   (`schema.edn`), and table namespaces are generated from it. The drift check
+   compares the database, the snapshot and the code in CI.
+2. **Run time.** Your queries use the generated tables and columns. Each query is
+   validated, coerced, rendered by HoneySQL and prepared once, then executed.
+3. **The boundary.** The same column schemas check what you write, encode it for
+   JDBC and decode what comes back, keyed and shaped as the query says.
+
+Diagram source: [`docs/architecture.puml`](docs/architecture.puml).
 
 ## Steps
 
@@ -428,6 +1981,39 @@ styles.
 JSON goes through jsonista, clojure.data.json or cheshire, whichever is on the
 classpath, or a codec set with `clooq.json/set-codec!`.
 
+## Malli
+
+```clojure
+(require '[clooq.malli :as cm])
+
+(cm/insert users/table {:keys :unqualified})  ; API payload: required = NOT NULL without default
+(cm/patch users/table)                        ; UPDATE payload
+(cm/result recent-spenders)                   ; what the query returns, outer-join NULLs included
+(cm/registry-for tables {:prefix "myapp.db"}) ; :myapp.db.users/row, /insert, /patch, /email, ...
+```
+
+Test data that PostgreSQL accepts, with unique keys respected:
+`(clooq.malli.generator/sample-rows users/table 100)`. It needs test.check.
+
+See [clooq.malli.md](clooq.malli.md) for the use cases and details.
+
+## What else clooq checks and does
+
+Beyond keeping code and database in sync:
+
+| Problem | clooq |
+|---|---|
+| Table and column names typed by hand as keywords | Generated vars. A typo or a dropped column is an *unresolved var*, so the compiler and clj-kondo catch it |
+| `[:= :users.id "42"]` fails only at runtime in the DB | `Type mismatch in [:= :users.id "42"]: users.id is bigint (numeric), but "42" is text`, raised where you build the query |
+| `INSERT` with a string too long, a NULL into NOT NULL, an unknown enum label, a missing column | All problems are reported as data before the query runs |
+| `[:= :age nil]` | Error with a hint to use `q/is-null` |
+| A column from a table that isn't in FROM/JOIN | `Column orders.total is used, but orders is not in FROM/JOIN` |
+| Enums, arrays, jsonb, timestamptz need casts and conversions | Done from the column type: `CAST(? AS mood)`, `CAST(ARRAY[?, ?] AS int4[])`, `Instant` in and out, json data in and out |
+| You have to work out the result shape and its NULLs from outer joins yourself | `cm/result` infers it; `{:validate? true}` checks real rows against it |
+| Multi-row INSERT with differing keys silently writes NULL over defaults | Missing values become `DEFAULT` |
+| Join conditions written by hand | `q/on-fk` builds them from the foreign keys |
+| Nested related rows mean either N+1 queries or hand-written grouping code | `q/with` fetches them through foreign keys with one query per relation |
+
 ## Code generation and the snapshot
 
 ```bash
@@ -457,21 +2043,112 @@ schemas are rendered unqualified, other schemas become `myapp.db.<schema>.<table
 
 The drift check is described in [How the check works](#how-the-check-works).
 
-## Malli
+## How the check works
 
-```clojure
-(require '[clooq.malli :as cm])
+(The *Build time* part of the [diagram](#how-clooq-works).)
 
-(cm/insert users/table {:keys :unqualified})  ; API payload: required = NOT NULL without default
-(cm/patch users/table)                        ; UPDATE payload
-(cm/result recent-spenders)                   ; what the query returns, outer-join NULLs included
-(cm/registry-for tables {:prefix "myapp.db"}) ; :myapp.db.users/row, /insert, /patch, /email, ...
+clooq checks a **real database**, not your migration scripts. It connects with
+JDBC, reads the structure the database reports (plus enum labels on PostgreSQL),
+and compares three things that must agree:
+
+```
+live database  ──introspect──>  resources/clooq/schema.edn  ──generate──>  src/myapp/db/*.clj
+                                (the snapshot, in git)                     (generated vars, in git)
 ```
 
-Test data that PostgreSQL accepts, with unique keys respected:
-`(clooq.malli.generator/sample-rows users/table 100)`. It needs test.check.
+Your code refers to the generated vars. When a column disappears from the
+database, regenerating removes its var, and every use of it becomes an unresolved
+var for the compiler and clj-kondo.
 
-See [clooq.malli.md](clooq.malli.md) for the use cases and details.
+`clooq.codegen/check!` compares the live database with the snapshot and the
+generated code, writes nothing, and exits with status 1 on any difference:
+
+```
+clooq: generated code does NOT match the database (regenerate it with clooq.codegen/generate!):
+  table without generated code: coupons (src/myapp/db/coupons.clj)
+  generated code of a table that is gone: src/myapp/db/order_items.clj
+  users (src/myapp/db/users.clj):
+    column added: users.phone varchar(20) NOT NULL DEFAULT
+    column dropped: age
+  schema snapshot differs
+```
+
+It compares:
+- **Tables:** present, missing or gone.
+- **Columns:** name, type, size/precision, nullability, default, enum labels,
+  array element type.
+- **Keys:** primary, unique and foreign keys.
+- **Generated files:** files that were edited by hand.
+
+**What you check depends on which database you point it at:**
+
+| Database | A passing check means |
+|---|---|
+| A fresh one, built from your migrations (CI) | The migrations in the repo and the code agree. **Use this one in CI.** |
+| Your local dev database | Your code matches your database, including changes not in the migrations |
+| Staging / production (read-only user) | The code matches what's deployed, so manual hotfixes and unapplied migrations show up |
+
+To check migrations, apply them to an empty database and run the check:
+
+```bash
+createdb app_ci
+your-migration-tool migrate --url postgresql://localhost/app_ci   # Flyway, Liquibase, migratus, ragtime, ...
+clojure -X:postgres:check :jdbc-url '"jdbc:postgresql://localhost/app_ci"' :ns-prefix myapp.db
+```
+
+The database applies the migrations itself, so any migration tool and any DDL
+works. The cost: generating and checking need a running database. Regenerating
+from the snapshot (`clojure -X:codegen`) doesn't.
+
+**Not covered:**
+- Queries written with plain keywords (`:users.email`) and SQL inside `q/raw`.
+- Check constraints, triggers, view definitions and permissions.
+- Changes in meaning when the type stays the same (e.g. a column that now holds
+  cents instead of euros).
+
+From Clojure: `(codegen/check opts)` returns the result as data.
+`(codegen/check! (assoc opts :exit? false))` throws instead of exiting, which
+suits a test.
+
+## Design principles
+
+These are the rules the code follows. When they conflict with convenience,
+they win.
+
+1. **Information is data.** A query is a HoneySQL map. Tables and columns are
+   records that print and read back as the data they are. The schema is an EDN
+   snapshot. Nothing hides behind objects or custom printers.
+2. **Maps are open.** Schemas accept keys they don't know, so a system can grow
+   by adding things. Remove unknown keys at the boundary (malli's
+   `strip-extra-keys-transformer`); don't reject them. Closed maps are opt-in.
+3. **Keys mean the same thing everywhere.** One key strategy (`clooq.keys`)
+   decides the keys of rows, result schemas, INSERT/UPDATE payloads and named
+   schemas. Result keys come from the query, not from what a JDBC driver happens
+   to report, so they are the same on every database.
+4. **Separate steps, each a function of data.**
+   `validate` → `coerce` → `render` → `prepare` → `execute!`. Each step can be
+   called and inspected on its own; `format` is just their composition.
+5. **Validation returns data.** `validate` returns every problem as a map
+   (`:clooq/error`, `:message`, details). Throwing is the caller's choice
+   (`validate!`).
+6. **No meaning in metadata.** Two equal values render the same SQL. Selection
+   shapes are settled when a query is built, and `q/as` is plain data.
+7. **The database is a boundary, handled by schemas.** The same malli column schema
+   does three jobs:
+   - it validates what you write;
+   - it encodes literals and parameters for JDBC;
+   - it decodes what comes back, via `db-transformer`.
+
+   Nothing is extended globally.
+8. **Compile once, run many.** Prepared queries, validators, decoders, encoders
+   and row readers are built once and reused. A clooq query should cost about
+   what the hand-written next.jdbc call costs (see [Performance](#performance)).
+9. **The snapshot is the source of truth.** The database is introspected into
+   `resources/clooq/schema.edn`. Generated code is derived from the snapshot, and
+   so is runtime use without codegen. The drift check compares all three.
+10. **Change freely until 1.0.** Nobody depends on clooq yet, so the design is
+    fixed rather than worked around. After 1.0, existing names keep their
+    meaning: things are added, not changed.
 
 ## Performance
 
