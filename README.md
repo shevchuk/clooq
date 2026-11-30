@@ -105,9 +105,26 @@ schemas are rendered unqualified, other schemas become `myapp.db.<schema>.<table
 
 ## Development
 
+All tooling comes from the Nix flake: JDK 21, Clojure CLI, clj-kondo and PostgreSQL 17.
+
 ```bash
-clojure -M:test   # unit tests + end-to-end tests on H2 (PostgreSQL mode)
+nix develop        # or `direnv allow` (uses .envrc)
+pg-up              # local throwaway PostgreSQL cluster in ./.pg on port 54329
+clojure -M:test    # unit tests, H2 end-to-end tests, PostgreSQL tests
+clj-kondo --lint src test
+pg-down
 ```
+
+The PostgreSQL tests run only when `CLOOQ_PG_URL` is set. The dev shell sets it.
+The tests recreate the `public` and `billing` schemas of that database.
+
+### Type notes
+
+Types clooq doesn't know (PostgreSQL enums, domains) are introspected as `:other`,
+and comparisons on them are not type-checked. pgjdbc reports enums as `VARCHAR`,
+but PostgreSQL rejects `enum_col = ?` when the parameter is sent as a varchar.
+Cast explicitly, e.g. `[:cast "active" :user_status]`, or connect with
+`stringtype=unspecified`.
 
 ## Status / roadmap
 
@@ -120,7 +137,7 @@ MVP. Done:
 - type, NULL and scope validation
 
 Next:
-- [ ] Test against a real PostgreSQL (enums, arrays, jsonb, domains)
+- [ ] First-class PostgreSQL enums: introspect the allowed values, validate them, cast automatically
 - [ ] Typed result shapes: known keys and types for `execute!` results
 - [ ] clj-kondo hooks / exported config for richer static checks
 - [ ] Window functions, CTE helpers, UNION in the DSL (they already work as raw HoneySQL data)

@@ -2,8 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clooq.core :as q]
             [clooq.schema :as s]
-            [clooq.fixtures :as f :refer [users orders u-id u-email u-age u-status
-                                          u-created-at o-id o-user-id o-total]]))
+            [clooq.fixtures :refer [users orders u-id u-email u-age u-status
+                                    u-created-at o-user-id o-total]]))
 
 (defn- error-kind [thunk]
   (try (thunk) nil
@@ -42,7 +42,7 @@
   (throws-kind? :type-mismatch (q/in u-id [1 "two"]))
   (throws-kind? :type-mismatch (q/like u-age "1%"))
   (throws-kind? :type-mismatch (q/between u-created-at 1 2))
-  (is (= [:between u-created-at (java.time.LocalDate/of 2026 1 1) (java.time.Instant/EPOCH)]
+  (is (= [:between u-created-at (java.time.LocalDate/of 2026 1 1) java.time.Instant/EPOCH]
          (q/between u-created-at (java.time.LocalDate/of 2026 1 1) java.time.Instant/EPOCH)))
   (is (= [:= u-id o-user-id] (q/= u-id o-user-id)))
   (is (= [:> [:count :*] 3] (q/> (q/count) 3)))

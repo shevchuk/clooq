@@ -83,13 +83,17 @@
   types (e.g. PostgreSQL enums, domains) become :other."
   ([type-name] (normalize-type type-name nil))
   ([type-name jdbc-type]
-   (let [n (some-> type-name str/lower-case str/trim (str/replace #"\(.*\)$" "") str/trim)]
+   (let [n (some-> type-name str/lower-case str/trim
+                   (str/replace #"\(.*\)" "") (str/replace #"\s+unsigned$" "") str/trim)]
      (cond
-       (nil? n) (get jdbc-type->type jdbc-type :other)
+       (str/blank? n) (get jdbc-type->type jdbc-type :other)
        (contains? type-name-aliases n) (type-name-aliases n)
        (or (str/starts-with? n "_") (str/ends-with? n "[]") (str/ends-with? n " array")) :array
        (str/starts-with? n "timestamp") (if (str/includes? n "with time zone") :timestamptz :timestamp)
-       :else (get jdbc-type->type jdbc-type :other)))))
+       ;; A named but unknown type (PostgreSQL enum, domain, ...) is NOT
+       ;; trusted to the JDBC code: pgjdbc reports enums as VARCHAR, yet
+       ;; PostgreSQL rejects `enum_col = ?::varchar`.
+       :else :other))))
 
 (defn value-group
   "Logical group of a literal Clojure/Java value, :null for nil, or nil when

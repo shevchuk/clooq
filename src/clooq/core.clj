@@ -15,7 +15,7 @@
 
   Operator helpers validate eagerly, so mistakes fail at the call site."
   (:refer-clojure :exclude [= not= < > <= >= and or not count min max
-                            update set format distinct group-by])
+                            update set format group-by])
   (:require [clojure.core :as c]
             [clojure.string]
             [honey.sql :as hsql]
@@ -436,13 +436,13 @@
   Pass `fk-name` when several foreign keys connect the two tables."
   ([a b] (on-fk a b nil))
   ([a b fk-name]
-   (let [refs? (fn [from to fk]
+   (let [refs? (fn [to fk]
                  (c/and (c/= (:name to) (get-in fk [:references :table]))
                         (c/= (:schema to) (get-in fk [:references :schema]))
                         (c/or (nil? fk-name) (c/= (name fk-name) (:name fk)))))
-         found (concat (for [fk (:foreign-keys a) :when (refs? a b fk)] [a b fk])
+         found (concat (for [fk (:foreign-keys a) :when (refs? b fk)] [a b fk])
                        (when (c/not= (:name a) (:name b))
-                         (for [fk (:foreign-keys b) :when (refs? b a fk)] [b a fk])))]
+                         (for [fk (:foreign-keys b) :when (refs? a fk)] [b a fk])))]
      (case (c/count found)
        0 (throw (ex-info (str "No foreign key between " (s/qualifier a) " and " (s/qualifier b))
                          {:clooq/error :no-foreign-key}))

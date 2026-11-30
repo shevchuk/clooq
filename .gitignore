@@ -3,3 +3,5 @@
 .lsp/.cache/
 .clj-kondo/.cache/
 target/
+.pg/
+.direnv/
