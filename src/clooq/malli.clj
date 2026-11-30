@@ -39,6 +39,7 @@
             [malli.transform :as mt]
             [clooq.json :as json]
             [clooq.keys :as keys]
+            [clooq.relations :as rel]
             [clooq.schema :as s])
   (:import (java.math BigDecimal RoundingMode)
            (java.time Instant OffsetDateTime ZoneOffset)
@@ -564,17 +565,35 @@
                 :form  (if (and nullable? (not (#{:nil :any} form))) [:maybe form] form)}))
            (select-columns (with-returning-scope q) #{})))))
 
+(declare result-row-form)
+
+(defn- relation-entries
+  "Entries for q/with relations: has-many -> [:vector row], belongs-to ->
+  [:maybe row], the related row inferred from its own query (recursively)."
+  [q opts]
+  (let [parent (rel/parent-table q)
+        k      (keys/strategy (:keys opts))]
+    (for [spec (:clooq/with q)
+          :let [{:keys [relation problem]} (rel/resolve-relation parent spec)]]
+      (if problem
+        (throw (ex-info (:message problem) problem))
+        (let [child-form (result-row-form (rel/child-query relation) opts)]
+          [(rel/result-key parent relation k)
+           (if (= :many (:kind relation)) [:vector child-form] [:maybe child-form])])))))
+
 (defn result-row-form
-  "Malli map form of one row returned by `q` (see `result-columns`).
-  When two columns get the same key the later one wins, as in the row.
+  "Malli map form of one row returned by `q` (see `result-columns`), with
+  the rows of its q/with relations nested. When two columns get the same
+  key the later one wins, as in the row.
   Options: :keys, :overrides, :closed? (default false)."
   ([q] (result-row-form q nil))
   ([q opts]
    (let [cols       (remove :star? (result-columns q opts))
          last-index (into {} (map-indexed (fn [i c] [(:key c) i])) cols)]
-     (into [:map (if (:closed? opts) {:closed true} {})]
-           (keep-indexed (fn [i {:keys [key form]}] (when (= i (last-index key)) [key form])))
-           cols))))
+     (-> [:map (if (:closed? opts) {:closed true} {})]
+         (into (keep-indexed (fn [i {:keys [key form]}] (when (= i (last-index key)) [key form])))
+               cols)
+         (into (relation-entries q opts))))))
 
 (defn result-row
   "Malli schema of one row returned by `q`; see `result-row-form`."

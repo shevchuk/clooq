@@ -295,6 +295,40 @@
                                                     (q/where (q/= (u "id") (:users/id row)))))]
               (is (= ["a\"b" "c\\d" "{}," "NULL"] (:users/tags back))))))))))
 
+(deftest postgres-relations
+  (when *ds*
+    (let [{:keys [tables]} (introspect/introspect *ds* {:schemas ["public" "billing"]})
+          table    (fn [n] (s/table (first (filter #(= n (:name %)) tables))))
+          users    (table "users")
+          invoices (table "invoices")
+          u        #(s/col users %)
+          i        #(s/col invoices %)]
+      (jdbc/with-transaction [tx *ds* {:rollback-only true}]
+        (let [ids (mapv :users/id (q/execute! tx (q/insert-into users [{(u "email") "rel1@x.io" (u "profile") {:vip true}}
+                                                                       {(u "email") "rel2@x.io" (u "status") "blocked"}]
+                                                                (q/returning (u "id")))))]
+          (q/execute! tx (q/insert-into invoices [{:user_id (first ids) :amount 10M :state "paid" :history ["active"]}
+                                                  {:user_id (first ids) :amount 2.5M}]))
+          (testing "has-many across schemas, with enum/array/jsonb/date values decoded and validated"
+            (let [rows (q/execute! tx (q/select [(u "email") (u "status") (u "profile")] (q/from users)
+                                                (q/where (q/in (u "id") ids))
+                                                (q/with invoices {:query (q/order-by (i "amount"))})
+                                                (q/order-by (u "email")))
+                                   {:validate? true})]
+              (is (= [["rel1@x.io" "active" {:vip true} [[2.50M "open" nil] [10.00M "paid" ["active"]]]]
+                      ["rel2@x.io" "blocked" nil []]]
+                     (map (juxt :users/email :users/status :users/profile
+                                #(mapv (juxt :invoices/amount :invoices/state :invoices/history) (:users/invoices %)))
+                          rows)))
+              (is (every? #(instance? LocalDate (:invoices/issued_on %)) (mapcat :users/invoices rows)))))
+          (testing "belongs-to from a schema-qualified table back to public"
+            (is (= #{"rel1@x.io"}
+                   (set (map (comp :users/email :invoices/user)
+                             (q/execute! tx (q/select [(i "amount")] (q/from invoices)
+                                                      (q/where (q/in (i "user_id") ids))
+                                                      (q/with users {:query (q/select [(u "email")])}))
+                                         {:validate? true})))))))))))
+
 (deftest postgres-generate-and-query
   (when *ds*
     (let [dir (tmp-dir)

@@ -27,6 +27,7 @@
             [clooq.jdbc :as cj]
             [clooq.keys :as keys]
             [clooq.malli :as cm]
+            [clooq.relations :as rel]
             [clooq.schema :as s])
   (:import (java.util.concurrent ConcurrentHashMap)))
 
@@ -109,13 +110,16 @@
     (s/column? x) (column-kw x)
     (s/table? x) (table-ref x)
     (map? x) (into {}
-                   (map (fn [[k v]]
+                   (comp
+                    ;; relations are executed by clooq, not rendered
+                    (remove (fn [[k]] (c/= :clooq/with k)))
+                    (map (fn [[k v]]
                           (let [v  (if (c/and (contains? selection-clauses k) (sequential? v))
                                      (mapv unalias v)
                                      v)
                                 v' (if (contains? bare-column-clauses k) (bare-names v) (->honey v))]
                             [(if (s/column? k) (keyword (:name k)) k)
-                             (if (c/= :values k) (fill-defaults v') v')])))
+                             (if (c/= :values k) (fill-defaults v') v')]))))
                    x)
     (vector? x) (mapv ->honey x)
     (seq? x) (doall (map ->honey x))
@@ -384,11 +388,24 @@
                       (when-not (c/and col (literal-for? col cv)) (walk-problems cv scope)))))
           m))
 
+(defn- relation-problems
+  "Problems of the q/with relations of `q`: each must resolve to one
+  foreign key, and the related query must be valid itself."
+  [q specs]
+  (let [parent (rel/parent-table q)]
+    (mapcat (fn [spec]
+              (let [{:keys [relation problem]} (rel/resolve-relation parent spec)]
+                (if problem
+                  [problem]
+                  (query-problems (rel/child-query relation) #{}))))
+            specs)))
+
 (defn- query-problems [q outer-scope]
   (let [scope  (into outer-scope (mapcat ref-qualifiers) (query-refs q))
         target (target-table q)]
     (mapcat (fn [[k v]]
               (case k
+                :clooq/with (relation-problems q v)
                 :set (assignment-problems target scope v)
                 :values (mapcat (fn [row]
                                   (if (map? row)
@@ -488,6 +505,7 @@
     (let [t (c/or (target-table x) target)]
       (into {} (map (fn [[k v]]
                       [k (case k
+                           :clooq/with v ; coerced when the related query runs
                            :set (coerce-assignments v t params)
                            :values (if (c/and (sequential? v) (every? map? v))
                                      (mapv #(coerce-assignments % t params) v)
@@ -629,9 +647,84 @@
     (assoc :builder-fn (cj/builder-fn (keys/strategy (get-in p [:result-opts :keys]))
                                       (:result-keys p)))))
 
+(defn- run-plain [connectable q opts]
+  (let [p (prepared-for q opts)]
+    (finish p (jdbc/execute! connectable (bind p (:params opts)) (jdbc-opts p opts))
+            (dissoc opts :validate?) false)))
+
+;; Relations (q/with): one query per relation, related rows attached by FK
+
+(def ^:private link-chunk
+  "Link values per related query (keeps parameter counts well below driver limits)."
+  1000)
+
+(defn- with-link-columns
+  "Ensure `cols` are selected by `q`; [q' keys-to-strip] — added columns are
+  removed from the rows afterwards, so rows keep the shape asked for."
+  [q cols k]
+  (let [selected (into #{} (keep #(when (s/column? %) [(:table %) (:name %)]))
+                       (c/or (:select q) (:select-distinct q)))
+        missing  (remove #(contains? selected [(:table %) (:name %)]) cols)]
+    [(if (seq missing)
+       (if (:select-distinct q)
+         (c/update q :select-distinct into missing)
+         (c/update q :select (fnil into []) missing))
+       q)
+     (mapv #(rel/link-key k %) missing)]))
+
+(declare run-rows)
+
+(defn- attach-relation [connectable parent rows relation opts]
+  (let [k          (keys/strategy (:keys opts))
+        {:keys [kind parent-cols child-cols child]} relation
+        pkeys      (mapv #(rel/link-key k (s/col parent %)) parent-cols)
+        tuples     (into [] (comp (map (fn [row] (mapv #(get row %) pkeys)))
+                                  (remove #(some nil? %))
+                                  (c/distinct))
+                         rows)
+        child-link (mapv #(s/col child %) child-cols)
+        ckeys      (mapv #(rel/link-key k %) child-link)
+        [cq strip] (with-link-columns (rel/child-query relation) child-link k)
+        children   (into [] (mapcat (fn [chunk]
+                                      (run-rows connectable
+                                                (c/update cq :where
+                                                          (fn [w] (let [l (rel/link-condition child-link chunk)]
+                                                                    (if w [:and w l] l))))
+                                                opts)))
+                         (partition-all link-chunk tuples))
+        groups     (c/group-by (fn [row] (mapv #(get row %) ckeys)) children)
+        rkey       (rel/result-key parent relation k)]
+    (mapv (fn [row]
+            (let [kids (map #(apply dissoc % strip) (get groups (mapv #(get row %) pkeys)))]
+              (assoc row rkey (if (c/= :many kind) (vec kids) (first kids)))))
+          rows)))
+
+(defn- run-rows
+  "Decoded rows of query map `q`, with its q/with relations attached."
+  [connectable q opts]
+  (if-let [specs (seq (:clooq/with q))]
+    (let [parent    (rel/parent-table q)
+          relations (mapv (fn [spec]
+                            (let [{:keys [relation problem]} (rel/resolve-relation parent spec)]
+                              (when problem (throw-problems [problem]))
+                              relation))
+                          specs)
+          k         (keys/strategy (:keys opts))
+          links     (c/distinct (mapcat (fn [r] (map #(s/col parent %) (:parent-cols r))) relations))
+          [q' strip] (with-link-columns (dissoc q :clooq/with) links k)
+          rows      (run-plain connectable q' opts)]
+      (mapv #(apply dissoc % strip)
+            (reduce (fn [rows r] (attach-relation connectable parent rows r opts)) rows relations)))
+    (run-plain connectable q opts)))
+
+(defn- relations-query [q]
+  (let [query (if (prepared? q) (:query q) q)]
+    (when (c/and (map? query) (seq (:clooq/with query))) query)))
+
 (defn execute!
   "Run a query map or a Prepared. Rows are decoded into application values
-  (java.time, json data, vectors) with the query's inferred result schema.
+  (java.time, json data, vectors) with the query's inferred result schema;
+  relations added with `with` are fetched and attached.
 
   Options: next.jdbc options plus
     :params     values of named parameters
@@ -642,22 +735,32 @@
     :format     HoneySQL format options (query maps only)"
   ([connectable q] (execute! connectable q {}))
   ([connectable q opts]
-   (let [p (prepared-for q opts)]
-     (finish p (jdbc/execute! connectable (bind p (:params opts)) (jdbc-opts p opts)) opts false))))
+   (if-let [query (relations-query q)]
+     (let [rows (run-rows connectable (validate! query) opts)]
+       (if (:validate? opts)
+         (cm/validate-result! query rows (select-keys opts [:keys :overrides]))
+         rows))
+     (let [p (prepared-for q opts)]
+       (finish p (jdbc/execute! connectable (bind p (:params opts)) (jdbc-opts p opts)) opts false)))))
 
 (defn execute-one!
   "Like `execute!`, returning the first row (or nil)."
   ([connectable q] (execute-one! connectable q {}))
   ([connectable q opts]
-   (let [p (prepared-for q opts)]
-     (finish p (jdbc/execute-one! connectable (bind p (:params opts)) (jdbc-opts p opts)) opts true))))
+   (if-let [query (relations-query q)]
+     (let [row (first (run-rows connectable (validate! query) opts))]
+       (if (:validate? opts)
+         (cm/validate-result! query row (assoc (select-keys opts [:keys :overrides]) :one? true))
+         row))
+     (let [p (prepared-for q opts)]
+       (finish p (jdbc/execute-one! connectable (bind p (:params opts)) (jdbc-opts p opts)) opts true)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Query composition
 
 (def ^:private concat-clauses
   #{:select :select-distinct :from :join :left-join :right-join :inner-join :full-join
-    :cross-join :group-by :order-by :returning :with :values})
+    :cross-join :group-by :order-by :returning :with :values :clooq/with})
 
 (defn- add-clause [acc [k v]]
   (cond
@@ -768,6 +871,24 @@
 
 (defn delete-from [table & clauses]
   (validate! (apply query {:delete-from table} clauses)))
+
+(defn with
+  "Fetch the rows of `table` related to each result row, through a foreign
+  key (no relation declarations): has-many -> a vector, belongs-to -> a
+  row or nil. One extra query per relation (WHERE fk IN (...)), not per row.
+
+    (q/select users/table (q/from users/table)
+              (q/with orders/table {:query (q/query (q/where (q/> orders/total 10))
+                                                    (q/order-by orders/id))
+                                    :with  [(q/with order-items/table)]}))
+
+  Options: :as (result key), :fk (foreign key name), :kind (:many / :one,
+  for self-references), :query (fragment for the related rows), :with
+  (nested relations, made with `with`)."
+  ([table] (with table nil))
+  ([table {:keys [with] :as opts}]
+   {:clooq/with [(cond-> (merge {:table table} (dissoc opts :with))
+                   (seq with) (assoc :with (vec (mapcat :clooq/with with))))]}))
 
 (defn on-conflict [& cols] {:on-conflict (vec cols)})
 (defn do-nothing [] {:do-nothing true})

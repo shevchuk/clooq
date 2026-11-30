@@ -179,6 +179,27 @@
     (testing "ad hoc queries hit the prepared cache"
       (is (< adhoc (* 4 plain)) (str "ad hoc " (fmt-ns adhoc) " vs next.jdbc " (fmt-ns plain))))))
 
+(deftest related-rows-without-n+1
+  (jdbc/execute! *ds* ["CREATE TABLE IF NOT EXISTS orders (id BIGINT PRIMARY KEY,
+                        user_id BIGINT NOT NULL REFERENCES users(id), total NUMERIC(10,2) NOT NULL)"])
+  (jdbc/execute! *ds* ["DELETE FROM orders"])
+  (jdbc/execute! *ds* [(str "INSERT INTO orders SELECT \"X\", MOD(\"X\", " rows ") + 1, \"X\" / 10.0"
+                            " FROM SYSTEM_RANGE(1, " (* 2 rows) ")")])
+  (let [parents  500
+        users-q  (q/select [(u "id") (u "email")] (q/from users)
+                           (q/where (q/<= (u "id") parents)))
+        orders-q (fn [id] (q/select [(o "id") (o "total")] (q/from orders) (q/where (q/= (o "user_id") id))))
+        naive    (record! (str parents " users with their orders") "query per user (N+1)"
+                          (measure #(mapv (fn [row] (assoc row :orders (q/execute! *ds* (orders-q (:users/id row)))))
+                                          (q/execute! *ds* users-q))
+                                   3))
+        with     (record! (str parents " users with their orders") "q/with (2 queries)"
+                          (measure #(q/execute! *ds* (q/query users-q
+                                                              (q/with orders {:query (q/select [(o "id") (o "total")])})))
+                                   3))]
+    (is (= parents (count (q/execute! *ds* (q/query users-q (q/with orders))))))
+    (is (> (/ naive with) 2) (str "N+1 " (fmt-ns naive) " vs q/with " (fmt-ns with)))))
+
 (deftest validation-scales-linearly
   (let [query-with (fn [n] (q/select [(u "email")] (q/from users)
                                      (apply q/where (for [i (range n)] (q/= (u "age") i)))))
