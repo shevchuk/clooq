@@ -1,6 +1,6 @@
 # clooq.malli
 
-> Status: **implemented**, steps 1–5 (see [Status](#status)). Use cases 1–5 below work today.
+> Status: **implemented** (see [Status](#status)). Use cases 1–5 below work today.
 
 clooq already knows every column's type, nullability, defaults and keys.
 [Malli](https://github.com/metosin/malli) is how the rest of a Clojure app
@@ -21,7 +21,7 @@ schema isn't updated, so requests pass validation and then fail in the DB with a
 **With clooq.malli:**
 
 ```clojure
-["/users" {:post {:parameters {:body (cm/insert users/table)}
+["/users" {:post {:parameters {:body (cm/insert users/table {:keys :unqualified})}
                   :handler create-user}}]
 ```
 
@@ -43,7 +43,7 @@ migration, API schema and docs.
 **With clooq.malli:**
 
 ```clojure
-(mg/generate (cm/insert users/table))
+(cg/generate-insert users/table)
 ;; => {:email "xK3@..." :age 41 :status "active"}
 ```
 
@@ -131,26 +131,29 @@ DB instead of reverse-engineering one.
 
 ```clojure
 (require '[clooq.malli :as cm]
-         '[clooq.malli.generator :as cg]   ; needs org.clojure/test.check
-         '[clooq.types :as ct])
+         '[clooq.malli.generator :as cg])  ; needs org.clojure/test.check
 
-;; Table schemas
+;; Table schemas (open maps; keys follow the :keys strategy, default :users/email)
 (cm/column users/email)   ; [:string {:max 255}]
-(cm/row users/table)      ; what SELECT returns: qualified keys, every column present
-(cm/insert users/table)   ; INSERT payload: unqualified keys, closed map;
-                          ; required = NOT NULL, no default, not identity
+(cm/row users/table)      ; what SELECT returns: every column present
+(cm/insert users/table)   ; INSERT payload: required = NOT NULL, no default, not identity
 (cm/patch users/table)    ; UPDATE payload: all optional, NOT NULL not nilable
 
-;; Query result schemas
+;; Query result schemas (SELECT and RETURNING)
+(cm/result-columns query) ; [{:key :users/email :table "users" :label "email" :form ...} ...]
 (cm/result-row query)     ; [:map ...] for one row
 (cm/result query)         ; [:vector [:map ...]]
 
-;; Reading values that match the schemas (java.time, json -> data, arrays -> vectors)
-(q/execute! ds query {:builder-fn ct/as-maps})
-(def db (ct/with-types ds))
+;; execute! decodes rows with the inferred schema; :validate? checks them
+(q/execute! ds query {:validate? true})
+(cm/explain-result query rows {})   ; problems as data, nil when valid
 
-;; Validate real results against the inferred schema (dev / tests)
-(q/execute! db query {:validate? true})
+;; Named schemas for an application registry
+(cm/registry-for tables {:prefix "myapp.db"})  ; :myapp.db.users/row, /insert, /patch, /email ...
+
+;; The boundary itself
+(m/decode (cm/row users/table) jdbc-row cm/db-transformer)
+((cm/column-encoder users/created-at) (java.time.Instant/now))  ; => OffsetDateTime
 
 ;; Test data PostgreSQL accepts
 (cg/generate-insert users/table)
@@ -158,12 +161,16 @@ DB instead of reverse-engineering one.
 (cg/insert-generator users/table opts)  ; test.check generator
 ```
 
-Options for `row` / `insert` / `patch` / `column`:
-- `:keys`: `:qualified` (`:users/email`), `:unqualified` (`:email`), `:kebab`
-  (`:users/created-at`), `:unqualified-kebab` (`:created-at`) or `(fn [column] key)`.
-- `:closed?`: closed or open map.
+Options for `row` / `insert` / `patch` / `column` / `result`:
+- `:keys`: a key strategy from `clooq.keys`: `:default` (`:users/email`),
+  `:unqualified`, `:kebab`, `:unqualified-kebab`, `(keys/prefixed "myapp")` or
+  `(fn [table label] key)`. Rows read by `execute!` use the same option, so the two
+  always agree.
+- `:closed?`: closed maps. Off by default: unknown keys pass, and you can remove
+  them with malli's `strip-extra-keys-transformer`.
 - `:only` / `:exclude`: pick columns by var or name.
-- `:overrides`: `{column schema}`, e.g. a real schema for a jsonb column.
+- `:overrides`: `{column schema}`, e.g. a real schema for a jsonb column. It keeps
+  the json marker, so the value is still parsed and serialized.
 - `:registry`: an extra malli registry for override schemas.
 - `:nullable?` (`column` only): force or drop `[:maybe]`.
 
@@ -172,24 +179,24 @@ Schemas are malli Schema instances bound to `cm/registry`: malli defaults, plus 
 
 ### Type mapping
 
-| clooq type | Malli schema | Read as (clooq.types) |
-|---|---|---|
-| `:smallint` `:integer` `:tinyint` | `[:int {:min .. :max ..}]` (the type's range) | `Integer` / `Short` |
-| `:bigint` | `:int` | `Long` |
-| `:decimal` numeric(p,s) | `[:clooq/decimal {:precision p :scale s}]` | `BigDecimal` |
-| `:real` `:double` | `:double` | `Double` (float4 widened without noise) |
-| `:varchar` `:char` | `[:string {:max n}]` | `String` |
-| `:text` `:clob` | `:string` | `String` |
-| `:boolean` / `:uuid` | `:boolean` / `:uuid` | |
-| `:date` | `:time/local-date` | `LocalDate` |
-| `:time` / `:timetz` | `:time/local-time` / `:time/offset-time` | `LocalTime` / `OffsetTime` |
-| `:timestamp` | `:time/local-date-time` | `LocalDateTime` |
-| `:timestamptz` | `:time/instant` | `Instant` |
-| `:json` `:jsonb` | `:any` (use `:overrides`) | Clojure data, keyword keys |
-| `:bytes` | `bytes?` | `byte[]` |
-| `:array` | `[:vector [:maybe <element>]]` | vector (elements converted) |
-| PG enum (`:enum`) | `[:enum "a" "b"]` | `String` |
-| `:other` | `:any` | driver default |
+| clooq type | Malli schema | Read as | Written as |
+|---|---|---|---|
+| `:smallint` `:integer` `:tinyint` | `[:int {:min .. :max ..}]` (the type's range) | `Integer` / `Short` | as is |
+| `:bigint` | `:int` | `Long` | as is |
+| `:decimal` numeric(p,s) | `[:clooq/decimal {:precision p :scale s}]` | `BigDecimal` | as is |
+| `:real` `:double` | `:double` | `Double` (float4 widened without noise) | as is |
+| `:varchar` `:char` | `[:string {:max n}]` | `String` | as is |
+| `:text` `:clob` | `:string` | `String` | as is |
+| `:boolean` / `:uuid` | `:boolean` / `:uuid` | | as is |
+| `:date` | `:time/local-date` | `LocalDate` | as is |
+| `:time` / `:timetz` | `:time/local-time` / `:time/offset-time` | `LocalTime` / `OffsetTime`, read without loss | as is |
+| `:timestamp` | `:time/local-date-time` | `LocalDateTime` | as is |
+| `:timestamptz` | `:time/instant` | `Instant` | `OffsetDateTime` (UTC) |
+| `:json` `:jsonb` | `[:any {:clooq/json true}]` (or an override) | Clojure data, keyword keys | JSON text, `CAST(? AS jsonb)` |
+| `:bytes` | `bytes?` | `byte[]` | as is |
+| `:array` | `[:vector [:maybe <element>]]` | vector (elements decoded) | `CAST(ARRAY[…] AS t[])`; a parameter is sent as a PG array literal |
+| PG enum (`:enum`) | `[:enum "a" "b"]` | `String` | `CAST(? AS mood)` |
+| `:other` | `:any` | driver default | as is |
 
 Nullable columns are wrapped in `[:maybe ...]`. PostgreSQL array elements are
 always nullable. The PG round-trip test found that.
@@ -198,6 +205,22 @@ always nullable. The PG round-trip test found that.
 are rejected. Extra fractional digits are allowed, because PG rounds them. The
 error message names the limit (`should be a number fitting numeric(10,2): at most 8
 integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
+
+### How the boundary works
+
+Reading happens in two steps:
+1. **`clooq.jdbc` reads each value without loss.** It picks one reader per column
+   from the column's SQL type, once per result set. Time types are read as
+   java.time (pgjdbc's `java.sql.Time` would drop microseconds and offsets), arrays
+   become vectors, json and citext become text.
+2. **`cm/db-transformer` decodes by schema.** The schema is the result schema the
+   query infers: json is parsed, array elements are turned into java.time,
+   `Float` becomes `Double`.
+
+Writing uses the column schema with the same transformer, then the SQL shape the
+column needs (the casts in the table above). For a named parameter, the column it
+is compared with or assigned to is remembered when the query is prepared, and the
+value is encoded when it is bound.
 
 ### Result inference rules
 
@@ -212,32 +235,32 @@ integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
   nilable only if all its arguments are.
 - `EXISTS` → `:boolean`. Comparisons → `[:maybe :boolean]`. A scalar subquery →
   its single column, nilable. Unknown expressions → `:any`.
-- **Keys follow next.jdbc.** A column expression is qualified by its *real* table,
-  even when it is aliased: `m.email AS manager` → `:users/manager`. Other
-  expressions use their alias, unqualified. When two columns map to the same key,
-  the later one wins, as in next.jdbc (e.g. a self join without aliases).
-- An unaliased expression is named as PostgreSQL names it: a function call
-  after the function (`:count`, `:max`, `:coalesce`, `:exists`, `:case`), a
-  scalar subquery after its column, anything else `:?column?`.
-- An alias is the label HoneySQL renders: `(q/as x :row-count)` is `AS row_count`, so
-  its key is `:row_count` (and `:row-count` with a kebab builder).
-- `{:keys :unqualified}` matches the `as-unqualified-maps` builders, `:kebab` and
-  `:unqualified-kebab` match `as-kebab-maps` and `as-unqualified-kebab-maps`
-  (wrap them with `ct/builder`). A function gets the qualified key.
+- **Keys come from the query**, as `(strategy table label)`:
+  - A column belongs to its *real* table, even when aliased: `m.email AS manager`
+    → `:users/manager`. A computed expression belongs to no table.
+  - The label is the alias as HoneySQL renders it: `(q/as x :row-count)` is
+    `AS row_count`, so its label is `row_count`.
+  - Without an alias, the label is the name PostgreSQL gives the column: a function
+    call is named after the function (`count`, `max`, `coalesce`, `exists`, `case`),
+    a scalar subquery after its column, anything else `?column?`.
+  - When two columns map to the same key, the later one wins, as in the row
+    (e.g. a self join without aliases).
+- RETURNING is described like a SELECT from the INSERT/UPDATE/DELETE target.
+- The row builder uses these keys by position. So rows and schemas agree on every
+  database, including H2, which reports no table for aliased columns. Only `*`
+  selections fall back to the driver's metadata, through the same strategy.
 
 ## How the catches were handled
 
-1. **Introspection** now records `:size`, `:precision`/`:scale`, PG enum labels
-   (from `pg_enum`, including enums in other schemas), array element types and
-   unique keys. Drivers report "unbounded" as `Integer/MAX_VALUE` or `0`, and
+1. **Introspection** records `:size`, `:precision`/`:scale`, PG enum labels (from
+   `pg_enum`, including enums in other schemas), array element types and unique
+   keys. Drivers report "unbounded" as `Integer/MAX_VALUE` or `0`, and
    introspection turns both into nil.
-2. **JDBC conversions** live in `clooq.types`. It's a next.jdbc column reader, so
-   nothing global changes. The writing side is handled in `clooq.core` when
-   rendering, because there the column type is known:
-   - an enum string becomes `CAST(? AS mood)`;
-   - a vector becomes `CAST(ARRAY[?, ?] AS int4[])`;
-   - a json map or vector becomes `CAST(? AS jsonb)`.
-   Without these casts PostgreSQL rejects varchar parameters for enums.
+2. **JDBC conversions** are part of the schema. There is no separate type-mapping
+   layer and nothing is extended globally: `clooq.jdbc` reads values without loss,
+   and `db-transformer` turns them into application values and back. Casts for
+   enums, arrays and json are rendered from the column type, because PostgreSQL
+   rejects varchar parameters for enums.
 3. **Generators** are built from the columns, not from the public schemas. Plain
    malli generation produces values PostgreSQL rejects or alters: years like -21364,
    nanosecond timestamps, non-JSON data in jsonb, float4 precision loss, padded
@@ -247,16 +270,14 @@ integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
 ## Status
 
 1. ✅ Introspection: size, precision/scale, PG enums, array element types, unique keys.
-2. ✅ `clooq.malli`: `column`, `row`, `insert`, `patch`, with key/selection/override options.
+2. ✅ `clooq.malli`: `column`, `row`, `insert`, `patch`, with key/selection/override options; open maps.
 3. ✅ `clooq.malli.generator`. A test.check property inserts generated rows of
    every type into real PostgreSQL and requires them to read back unchanged.
    A mutation check confirmed that the property fails when it should.
-4. ✅ `clooq.types`: read mapping, plus type-aware literal rendering for writes.
-5. ✅ `cm/result` / `cm/result-row` with outer-join nullability, and `:validate?`
-   in `execute!` / `execute-one!`. Checked against real PostgreSQL results.
-6. Later:
-   - FK-aware graph generation (a user, its orders and their items);
-   - named registry schemas (`::users/row`);
-   - a reitit/OpenAPI example.
-7. ✅ Kebab-case keys: `:keys :kebab` / `:unqualified-kebab` for row and result
-   schemas, matching next.jdbc's kebab builders.
+4. ✅ The boundary: `db-transformer` plus `clooq.jdbc`, the lossless reader with
+   keys taken from the query. Rows are decoded by default.
+5. ✅ `cm/result` / `cm/result-row` with outer-join nullability, covering RETURNING too,
+   plus `:validate?` and `explain-result`. Checked against real PostgreSQL results.
+6. ✅ Named registry schemas (`cm/registry-for`).
+7. ✅ Key strategies (`clooq.keys`), shared by schemas and rows.
+8. Later: FK-aware graph generation (a user, its orders and their items), a reitit/OpenAPI example.
