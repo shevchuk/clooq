@@ -23,7 +23,8 @@
     array            -> [:vector [:maybe <element schema>]]
     json/jsonb, other -> :any (override per column with :overrides)
   Nullable columns are wrapped in [:maybe ...]."
-  (:require [clojure.string :as str]
+  (:require [camel-snake-kebab.core :as csk]
+            [clojure.string :as str]
             [malli.core :as m]
             [malli.experimental.time :as met]
             [malli.json-schema :as json-schema]
@@ -147,16 +148,38 @@
 ;; ---------------------------------------------------------------------------
 ;; Table -> map schemas
 
+(def ^:private key-styles
+  "Keyword transformations of a qualified key (:table/label), matching the
+  next.jdbc builders: as-maps, as-unqualified-maps, as-kebab-maps,
+  as-unqualified-kebab-maps (next.jdbc kebabs with camel-snake-kebab)."
+  {:qualified         identity
+   :unqualified       #(keyword (name %))
+   :kebab             #(keyword (some-> (namespace %) csk/->kebab-case) (csk/->kebab-case (name %)))
+   :unqualified-kebab #(keyword (csk/->kebab-case (name %)))})
+
+(defn- unknown-keys-option [keys-opt what]
+  (ex-info (str "Unknown :keys option " (pr-str keys-opt)
+                "; use :qualified, :unqualified, :kebab, :unqualified-kebab or a function of " what)
+           {:keys keys-opt}))
+
 (defn key-fn
-  "Map-key function for a :keys option (:qualified, :unqualified or a fn)."
+  "Map-key function of a column for a :keys option: :qualified,
+  :unqualified, :kebab, :unqualified-kebab (as the next.jdbc builders of
+  those names) or a function of the column."
   [keys-opt]
   (cond
     (fn? keys-opt) keys-opt
-    (= :qualified keys-opt) (fn [col] (keyword (:table col) (:name col)))
-    (= :unqualified keys-opt) (fn [col] (keyword (:name col)))
-    :else (throw (ex-info (str "Unknown :keys option " (pr-str keys-opt)
-                               "; use :qualified, :unqualified or a function of the column")
-                          {:keys keys-opt}))))
+    (key-styles keys-opt) (comp (key-styles keys-opt) (fn [col] (keyword (:table col) (:name col))))
+    :else (throw (unknown-keys-option keys-opt "the column"))))
+
+(defn- result-key-fn
+  "Like `key-fn`, for result rows: a function of the qualified key."
+  [keys-opt]
+  (cond
+    (nil? keys-opt) identity
+    (fn? keys-opt) keys-opt
+    (key-styles keys-opt) (key-styles keys-opt)
+    :else (throw (unknown-keys-option keys-opt "the qualified key"))))
 
 (defn- col-name [x]
   (if (s/column? x) (:name x) (name x)))
@@ -215,7 +238,7 @@
 
 (defn row
   "Malli schema of a table row (see `row-form`). Options:
-    :keys      :qualified | :unqualified | (fn [column] key)
+    :keys      :qualified | :unqualified | :kebab | :unqualified-kebab | (fn [column] key)
     :closed?   closed map
     :only      columns (or names) to include
     :exclude   columns (or names) to leave out
@@ -302,6 +325,12 @@
       (let [[_ info] (first entries)] (assoc info :nullable? true :column nil))
       {:form :any :nullable? true})))
 
+(defn- sql-label
+  "The column label an alias gets in SQL: HoneySQL renders :row-count as
+  row_count, and that is the key next.jdbc builds from."
+  [alias]
+  (str/replace (name alias) "-" "_"))
+
 (defn- expr-info
   "{:form malli-form :nullable? bool :column Column-or-nil} for a select
   expression; for a query map {:entries [[key info] ...]}."
@@ -325,9 +354,9 @@
                                      (subquery-info e opt)
                                      (expr-info e opt))
                               k    (cond
-                                     (and (:column info) alias) (keyword (:table (:column info)) (name alias))
+                                     (and (:column info) alias) (keyword (:table (:column info)) (sql-label alias))
                                      (:column info) (keyword (:table (:column info)) (:name (:column info)))
-                                     alias (keyword (name alias))
+                                     alias (keyword (sql-label alias))
                                      (and (keyword? e) (re-find #"\." (name e)))
                                      (let [[t c] (str/split (name e) #"\." 2)] (keyword t c))
                                      (keyword? e) e
@@ -364,19 +393,20 @@
     * keys follow next.jdbc: column expressions are qualified by their real
       table (also when aliased: m.email AS manager -> :users/manager),
       other expressions use their alias, unqualified.
-  Options: :keys :qualified (default) | :unqualified (as-unqualified-maps),
-  :closed? (default true), :overrides as for `column`."
+  Options: :keys :qualified (default) | :unqualified | :kebab |
+  :unqualified-kebab (the next.jdbc builders of those names) | a function
+  of the qualified key; :closed? (default true), :overrides as for `column`."
   ([q] (result-row-form q nil))
   ([q opts]
    (when-not (and (map? q) (or (:select q) (:select-distinct q)))
      (throw (ex-info "result schemas need a SELECT query map" {:clooq/error :not-a-select})))
-   (let [unqualified? (= :unqualified (:keys opts))
-         entries      (:entries (expr-info q #{}))
-         ov           (overrides-index (:overrides opts))]
+   (let [key-of  (result-key-fn (:keys opts))
+         entries (:entries (expr-info q #{}))
+         ov      (overrides-index (:overrides opts))]
      (into [:map (if (get opts :closed? true) {:closed true} {})]
            (map (fn [[k {:keys [form nullable? column]}]]
                   (let [form (or (when column (get ov (column-key column))) (unwrap form))]
-                    [(if unqualified? (keyword (name k)) k)
+                    [(key-of k)
                      (if (and nullable? (not (#{:nil :any} form))) [:maybe form] form)])))
            ;; like next.jdbc, a later column with the same key wins
            (let [last-index (into {} (map-indexed (fn [i [k _]] [k i])) entries)]

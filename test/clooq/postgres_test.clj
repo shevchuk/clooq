@@ -7,6 +7,7 @@
             [malli.core :as m]
             [malli.error :as me]
             [next.jdbc :as jdbc]
+            [next.jdbc.result-set :as rs]
             [clooq.codegen :as codegen]
             [clooq.core :as q]
             [clooq.introspect :as introspect]
@@ -236,6 +237,18 @@
             (is (<= 20 (count (q/execute! tx (q/select all (q/from all))
                                          {:builder-fn ct/as-unqualified-maps :validate? true
                                           :keys :unqualified})))))
+          (testing "kebab builders: an aliased column keeps its table, dashed aliases are labels with underscores"
+            (let [q (q/select [(u "created_at") (q/as (u "email") :e-mail) (q/as (q/count (i "id")) :invoice-count)]
+                              (q/from users)
+                              (q/left-join invoices (q/on-fk invoices users))
+                              (q/where (q/in (u "id") ids))
+                              (q/group-by (u "created_at") (u "email")))]
+              (is (= #{:users/created-at :users/e-mail :invoice-count}
+                     (set (keys (first (q/execute! tx q {:builder-fn (ct/builder rs/as-kebab-maps)
+                                                         :validate? true :keys :kebab}))))))
+              (is (= #{:created-at :e-mail :invoice-count}
+                     (set (keys (first (q/execute! tx q {:builder-fn (ct/builder rs/as-unqualified-kebab-maps)
+                                                         :validate? true :keys :unqualified-kebab}))))))))
           (testing "execute-one! with no row returns nil and validates"
             (is (nil? (q/execute-one! tx (q/select [(u "email")] (q/from users) (q/where (q/= (u "id") -1)))
                                       opts)))))))))

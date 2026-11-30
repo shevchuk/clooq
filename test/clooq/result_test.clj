@@ -3,6 +3,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [malli.core :as m]
             [next.jdbc :as jdbc]
+            [next.jdbc.result-set :as rs]
+            [clojure.string]
             [clooq.core :as q]
             [clooq.malli :as cm]
             [clooq.schema :as s]
@@ -90,6 +92,20 @@
                                          (q/from users) (q/join orders (q/on-fk orders users))
                                          (q/group-by u-email))
                                {:keys :unqualified})))))
+  (testing "an alias is the SQL label HoneySQL renders: dashes become underscores"
+    (is (= ["SELECT users.email AS e_mail, COUNT(*) AS row_count FROM users"]
+           (q/format (q/select [(q/as u-email :e-mail) (q/as (q/count) :row-count)] (q/from users)))))
+    (is (= [:users/e_mail :row_count]
+           (map first (entries (q/select [(q/as u-email :e-mail) (q/as (q/count) :row-count)]
+                                         (q/from users)))))))
+  (testing ":keys :kebab / :unqualified-kebab match as-kebab-maps / as-unqualified-kebab-maps"
+    (let [q (q/select [u-email u-created-at (q/as (q/count) :row_count)]
+                      (q/from users) (q/group-by u-email u-created-at))]
+      (is (= [:users/email :users/created-at :row-count] (map first (entries q {:keys :kebab}))))
+      (is (= [:email :created-at :row-count] (map first (entries q {:keys :unqualified-kebab}))))))
+  (testing ":keys as a function of the qualified key"
+    (is (= [:EMAIL] (map first (entries (q/select [u-email] (q/from users))
+                                        {:keys #(keyword (clojure.string/upper-case (name %)))})))))
   (testing "raw HoneySQL keywords: qualified keys, unknown type"
     (is (= {:users/email :any :email :any}
            (entry-map {:select [:users.email :email] :from [:users]})))))
@@ -158,6 +174,21 @@
       (testing ":keys :unqualified with the unqualified builder"
         (is (= 2 (count (q/execute! conn left {:builder-fn ct/as-unqualified-maps
                                                 :validate? true :keys :unqualified})))))
+      (testing "kebab builders, with aliases"
+        (let [q (q/select [u-email u-created-at (q/as o-total :order-total) (q/as (q/count) :row-count)]
+                          (q/from users) (q/left-join orders (q/on-fk orders users))
+                          (q/group-by u-email u-created-at o-total))]
+          (is (= #{:email :created-at :order-total :row-count}
+                 (set (keys (first (q/execute! conn q {:builder-fn (ct/builder rs/as-unqualified-kebab-maps)
+                                                       :validate? true :keys :unqualified-kebab}))))))
+          ;; (H2 reports no table for an aliased column, PostgreSQL does: see postgres-test)
+          (is (= #{:users/email :users/created-at :orders/total :row-count}
+                 (set (keys (first (q/execute! conn (assoc q :select (assoc (:select q) 2 o-total))
+                                               {:builder-fn (ct/builder rs/as-kebab-maps)
+                                                :validate? true :keys :kebab}))))))
+          (is (= #{:email :created_at :order_total :row_count}
+                 (set (keys (first (q/execute! conn q {:builder-fn ct/as-unqualified-maps
+                                                       :validate? true :keys :unqualified}))))))))
       (testing "without the clooq.types builder, java.time mismatches are reported"
         (let [e (try (q/execute! conn left {:validate? true}) nil
                      (catch clojure.lang.ExceptionInfo e e))]

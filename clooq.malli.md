@@ -215,7 +215,11 @@ integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
   even when it is aliased: `m.email AS manager` → `:users/manager`. Other
   expressions use their alias, unqualified. When two columns map to the same key,
   the later one wins, as in next.jdbc (e.g. a self join without aliases).
-- `{:keys :unqualified}` matches the `as-unqualified-maps` builders.
+- An alias is the label HoneySQL renders: `(q/as x :row-count)` is `AS row_count`, so
+  its key is `:row_count` (and `:row-count` with a kebab builder).
+- `{:keys :unqualified}` matches the `as-unqualified-maps` builders, `:kebab` and
+  `:unqualified-kebab` match `as-kebab-maps` and `as-unqualified-kebab-maps`
+  (wrap them with `ct/builder`). A function gets the qualified key.
 
 ## How the catches were handled
 
