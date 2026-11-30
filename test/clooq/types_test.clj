@@ -25,6 +25,7 @@
     "_mood" :array
     "\"billing\".\"_state\"" :array
     "INTEGER ARRAY" :array
+    "citext" :string
     "int4" nil
     "varchar" nil
     "numeric" nil

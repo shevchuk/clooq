@@ -28,6 +28,7 @@
    "DROP SCHEMA IF EXISTS billing CASCADE"
    "CREATE SCHEMA public"
    "CREATE SCHEMA billing"
+   "CREATE EXTENSION citext SCHEMA public"
    "CREATE TYPE user_status AS ENUM ('active', 'blocked')"
    "CREATE TABLE users (
       id BIGSERIAL PRIMARY KEY,
@@ -51,7 +52,7 @@
       id SERIAL PRIMARY KEY,
       tsz TIMESTAMPTZ, ts TIMESTAMP, d DATE, t TIME, ttz TIMETZ,
       js JSONB, jn JSON, r REAL, f FLOAT8, n NUMERIC(10,2), u UUID, b BYTEA, m user_status,
-      ia INT4[], ta TEXT[], ea user_status[], tsa TIMESTAMPTZ[], da DATE[])"])
+      ia INT4[], ta TEXT[], ea user_status[], tsa TIMESTAMPTZ[], da DATE[], ci CITEXT)"])
 
 (use-fixtures :once
   (fn [t]
@@ -121,7 +122,8 @@
                 "ta"  ["a" nil "c"]
                 "ea"  ["active" "blocked"]
                 "tsa" [inst]
-                "da"  [(LocalDate/of 2026 1 2)]}
+                "da"  [(LocalDate/of 2026 1 2)]
+                "ci"  "Mixed@Case.io"}
           {id :all_types/id} (q/execute-one! *ds* (q/insert-into t (update-keys vals col)
                                                                  (q/returning (col "id"))))
           row (q/execute-one! *ds* (q/select t (q/from t) (q/where (q/= (col "id") id)))

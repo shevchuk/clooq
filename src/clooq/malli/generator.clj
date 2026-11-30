@@ -235,7 +235,12 @@
   [table opts rows]
   (let [k     (cm/key-fn (get opts :keys :unqualified))
         ukeys (mapv (fn [names] (mapv #(s/col table %) names)) (:unique-keys table))
-        tuple (fn [row cols] (mapv #(get row (k %)) cols))]
+        ;; what the database compares: citext ignores case
+        dbval (fn [col v]
+                (if (and (string? v) (= "citext" (some-> (:db-type col) str/lower-case)))
+                  (str/lower-case v)
+                  v))
+        tuple (fn [row cols] (mapv #(dbval % (get row (k %))) cols))]
     (loop [[row & more] rows seen {} out []]
       (if (nil? row)
         out

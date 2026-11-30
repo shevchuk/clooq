@@ -81,6 +81,8 @@
       (#{"timetz" "time with time zone"} t) :timetz
       (#{"json" "jsonb"} t) :json
       (#{"float4" "real"} t) :real
+      ;; extension type clooq treats as text; pgjdbc returns a PGobject for it
+      (= "citext" t) :string
       (or (str/starts-with? t "_") (str/includes? t ".\"_")
           (str/ends-with? t " array") (str/ends-with? t "[]")) :array
       :else nil)))
@@ -120,6 +122,7 @@
     :timetz      (.getObject rs i OffsetTime)
     :json        (read-json (.getString rs i))
     :real        (float->double (.getObject rs i))
+    :string      (.getString rs i)
     :array       (some-> (.getArray rs i) array->vector)
     (.getObject rs i)))
 

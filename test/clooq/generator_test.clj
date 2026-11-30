@@ -1,5 +1,6 @@
 (ns clooq.generator-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
@@ -153,6 +154,18 @@
         (doseq [cols [[:id] [:code] [:kind] [:x :y]]]
           (let [tuples (map (apply juxt cols) rows)]
             (is (= (count tuples) (count (distinct tuples))) (str cols))))))))
+
+(deftest unique-keys-of-case-insensitive-text
+  (let [t (s/table {:name "accounts"
+                    :columns [{:name "email" :type :text :db-type "citext"}
+                              {:name "nick" :type :text :db-type "text"}]
+                    :unique-keys [["email"] ["nick"]]})
+        rows (cg/make-unique t nil [{:email "Ann@x.io" :nick "a"}
+                                    {:email "ann@X.IO" :nick "A"}])]
+    (is (= 2 (count rows)))
+    (is (= 2 (count (distinct (map (comp str/lower-case :email) rows))))
+        "citext values that differ only in case collide in PostgreSQL")
+    (is (= ["a" "A"] (map :nick rows)) "plain text stays case-sensitive")))
 
 (deftest unique-repair-property
   (testing "make-unique always yields rows unique on every key"
