@@ -26,26 +26,35 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 ## Contents
 
 **Learn it, step by step**
+
 1. [A first look](#a-first-look): one query, read line by line.
-2. [Why not just HoneySQL?](#why-not-just-honeysql), [Why clooq is not an ORM](#why-clooq-is-not-an-orm)
-   and [Should you use it?](#should-you-use-it)
+2. Why it exists: [Why not just HoneySQL?](#why-not-just-honeysql),
+   [Why clooq is not an ORM](#why-clooq-is-not-an-orm), [Should you use it?](#should-you-use-it)
+   and [Database support](#database-support).
 3. [Getting started](#getting-started): add the dependency and generate the code.
-4. [Tutorial: your first queries](#tutorial-your-first-queries): select, filter, aggregate,
-   join, write, parameters, transactions, related rows, and what a mistake looks like.
-5. [SQL to clooq cookbook](#sql-to-clooq-cookbook): about 90 SQL statements next to their
-   clooq equivalents.
-6. [Moving from HoneySQL to clooq](#moving-from-honeysql-to-clooq): convert an existing
-   project one query at a time, and what changes when you do.
+4. [Tutorial: your first queries](#tutorial-your-first-queries): select, filter, aggregate, join,
+   write, parameters, transactions, related rows, and what a mistake looks like.
+5. [SQL to clooq cookbook](#sql-to-clooq-cookbook): about 90 SQL statements next to their clooq
+   equivalents.
+6. [Moving from HoneySQL to clooq](#moving-from-honeysql-to-clooq): convert an existing project one
+   query at a time, and what changes when you do.
 
 **Understand it**
-7. [How clooq works](#how-clooq-works), [Steps](#steps), [Two styles, one validator](#two-styles-one-validator),
-   [Related rows](#related-rows-qwith), [Keys](#keys), [The database boundary](#the-database-boundary), [Malli](#malli)
-8. [Code generation and the snapshot](#code-generation-and-the-snapshot) and
-   [How the check works](#how-the-check-works) (the CI drift check)
-9. [Design principles](#design-principles), [Performance](#performance),
-   [Compared with Korma](#compared-with-korma), [Namespaces](#namespaces),
-   [Development](#development), [Releasing](#releasing), [License](#license),
-   [Status / roadmap](#status--roadmap)
+
+- How queries run: [How clooq works](#how-clooq-works), [Steps](#steps),
+  [Two styles, one validator](#two-styles-one-validator).
+- Results and values: [Related rows](#related-rows-qwith), [Keys](#keys),
+  [The database boundary](#the-database-boundary), [Malli](#malli),
+  [What else clooq checks and does](#what-else-clooq-checks-and-does).
+- The schema as code: [Code generation and the snapshot](#code-generation-and-the-snapshot),
+  [How the check works](#how-the-check-works) (the CI drift check).
+- Background: [Design principles](#design-principles), [Performance](#performance),
+  [Compared with Korma](#compared-with-korma), [Namespaces](#namespaces).
+
+**The project**
+
+- [Development](#development), [Releasing](#releasing), [License](#license),
+  [Status / roadmap](#status--roadmap).
 
 ## A first look
 
