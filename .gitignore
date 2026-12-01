@@ -6,3 +6,7 @@ target/
 .pg/
 .direnv/
 *.~undo-tree~
+
+# local release helper (reads Clojars credentials from ~/.clojars)
+scripts/deploy_to_clojars.sh
+.clj-kondo/imports/

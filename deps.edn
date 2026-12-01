@@ -1,7 +1,13 @@
 {:paths ["src"]
- :deps {com.github.seancorfield/honeysql {:mvn/version "2.7.1295"}
+ :deps {;; the oldest Clojure clooq is tested with (clooq.malli.generator uses random-uuid)
+        org.clojure/clojure {:mvn/version "1.11.1"}
+        com.github.seancorfield/honeysql {:mvn/version "2.7.1295"}
         com.github.seancorfield/next.jdbc {:mvn/version "1.3.1048"}
-        metosin/malli {:mvn/version "0.20.4"}}
+        metosin/malli {:mvn/version "0.20.4"}
+        ;; the default JSON codec for json/jsonb columns (jsonista or cheshire win when present)
+        org.clojure/data.json {:mvn/version "2.5.1"}
+        ;; used directly by clooq.keys (it also comes with next.jdbc)
+        camel-snake-kebab/camel-snake-kebab {:mvn/version "0.4.3"}}
  :aliases
  {;; clojure -X:test
   :test {:extra-paths ["test"]
@@ -33,8 +39,12 @@
   :gen {:exec-fn clooq.codegen/generate!
         :exec-args {:out-dir "src"}}
 
-  ;; build the jar (version in build.clj): clojure -T:build jar
-  :build {:deps {io.github.clojure/tools.build {:git/tag "v0.10.14" :git/sha "1176afd"}}
+  ;; release tasks (version and coordinates in build.clj):
+  ;;   clojure -T:build jar       build target/clooq-<version>.jar
+  ;;   clojure -T:build install   install it into ~/.m2 to try it locally
+  ;;   clojure -T:build deploy    push it to Clojars (see build.clj)
+  :build {:deps {io.github.clojure/tools.build {:git/tag "v0.10.14" :git/sha "1176afd"}
+                 slipset/deps-deploy {:mvn/version "0.2.5"}}
           :ns-default build}
 
   ;; regenerate code from resources/clooq/schema.edn, no database needed
