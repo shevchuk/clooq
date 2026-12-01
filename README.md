@@ -1,5 +1,7 @@
 # clooq
 
+[![Clojars Project](https://img.shields.io/clojars/v/net.clojars.shevchuk/clooq.svg)](https://clojars.org/net.clojars.shevchuk/clooq)
+
 jOOQ-style, schema-aware SQL for Clojure, built on
 [HoneySQL](https://github.com/seancorfield/honeysql),
 [next.jdbc](https://github.com/seancorfield/next-jdbc) and
