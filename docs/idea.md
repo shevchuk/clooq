@@ -233,7 +233,7 @@ real rows, document an endpoint, or generate test data.
 - **Not everything in the database is understood.** Check constraints, triggers, view
   definitions and permissions are out of scope, and so is a change of *meaning* when the
   type stays the same (a column that now holds cents instead of euros).
-- **Early.** Version 0.0.1, unpublished, and the API may still change.
+- **Early.** Version 0.0.1, and the API may still change.
 
 ## Where to go from here
 

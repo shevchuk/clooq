@@ -8,7 +8,8 @@ expresses that kind of knowledge. `clooq.malli` connects the two, so the databas
 schema becomes **the single source of truth for API validation, docs, test data
 and query result shapes**.
 
-Malli stays an optional dependency: `clooq.core` doesn't require it.
+Malli is a dependency of clooq: `clooq.core` uses these schemas to check, encode and decode
+values.
 
 ## What it gives the developer
 
@@ -44,7 +45,7 @@ migration, API schema and docs.
 
 ```clojure
 (cg/generate-insert users/table)
-;; => {:email "xK3@..." :age 41 :status "active"}
+;; => {:users/email "xK3@..." :users/age 41 :users/status "active"}
 ```
 
 - Fixtures that always satisfy the current constraints: lengths, enums, NOT NULL.
@@ -73,7 +74,7 @@ production for the first user with no orders.
 ;; [:vector [:map
 ;;   [:users/email :string]
 ;;   [:n :int]
-;;   [:orders/total [:maybe decimal?]]]]   ; nullable because of the LEFT JOIN
+;;   [:orders/total [:maybe :clooq/decimal]]]]   ; nullable because of the LEFT JOIN
 ```
 
 - Nullability is inferred **per query**, including through outer joins.
@@ -194,7 +195,7 @@ Schemas are malli Schema instances bound to `cm/registry`: malli defaults, plus 
 | `:timestamptz` | `:time/instant` | `Instant` | `OffsetDateTime` (UTC) |
 | `:json` `:jsonb` | `[:any {:clooq/json true}]` (or an override) | Clojure data, keyword keys | JSON text, `CAST(? AS jsonb)` |
 | `:bytes` | `bytes?` | `byte[]` | as is |
-| `:array` | `[:vector [:maybe <element>]]` | vector (elements decoded) | `CAST(ARRAY[…] AS t[])`; a parameter is sent as a PG array literal |
+| `:array` | `[:vector [:maybe <element>]]` | vector (elements decoded) | `CAST(ARRAY[…] AS t[])`, or `CAST(? AS t[])` with a PG array literal when bound as a parameter |
 | PG enum (`:enum`) | `[:enum "a" "b"]` | `String` | `CAST(? AS mood)` |
 | `:other` | `:any` | driver default | as is |
 

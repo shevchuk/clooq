@@ -16,7 +16,8 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 > problem clooq solves, how it works, and what it deliberately is not (in short: the database
 > schema becomes part of your Clojure code).
 >
-> **Version 0.0.1**: early and unpublished; the API may still change.
+> **Version 0.0.1**: early; the API may still change. On Clojars as
+> [`net.clojars.shevchuk/clooq`](https://clojars.org/net.clojars.shevchuk/clooq).
 >
 > **Database support:** PostgreSQL only, for now. See [Database support](#database-support).
 
@@ -41,7 +42,8 @@ schema becomes code and data**. One snapshot of the schema drives four things:
    [How the check works](#how-the-check-works) (the CI drift check)
 9. [Design principles](#design-principles), [Performance](#performance),
    [Compared with Korma](#compared-with-korma), [Namespaces](#namespaces),
-   [Development](#development), [Status / roadmap](#status--roadmap)
+   [Development](#development), [Releasing](#releasing), [License](#license),
+   [Status / roadmap](#status--roadmap)
 
 ## A first look
 
@@ -160,7 +162,7 @@ queries checked against it.
 | Saves an object graph (a parent and its children) | **One statement writes to one table.** A parent and its children are separate statements in a transaction (example below). |
 | Needs entities declared by hand | **Nothing is declared.** Tables, columns and relations are read from the database. |
 | Hides SQL behind an object API | **SQL stays visible.** A query is a HoneySQL map, and `q/format` shows the SQL and parameters before anything runs. |
-| Keeps a session or unit of work, often global | **No session, no global state.** Any next.jdbc connectable works, including a transaction. |
+| Keeps a session or unit of work, often global | **No session, no global configuration.** Any next.jdbc connectable works, including a transaction. The only shared state is internal caches of compiled queries and schemas (`q/clear-caches!` empties them). |
 
 Saving a parent with its children, without an object graph:
 
@@ -246,7 +248,7 @@ validation of names, scope and basic types. These parts assume PostgreSQL:
 | Feature | PostgreSQL-specific because |
 |---|---|
 | Enums | Labels are read from `pg_enum`; values are sent as `CAST(? AS type)` |
-| Arrays | `CAST(ARRAY[…] AS t[])` and PostgreSQL array literals for parameters |
+| Arrays | `CAST(ARRAY[…] AS t[])`, or one PostgreSQL array literal `CAST(? AS t[])` when the vector is bound as a parameter |
 | json / jsonb | `CAST(? AS jsonb)` |
 | Result inference | SUM/AVG result types and the names of unaliased columns follow PostgreSQL's rules |
 | Test data generators | Value ranges, precision and text rules are PostgreSQL's |
@@ -264,19 +266,22 @@ a JDK and the Clojure CLI tools.
 
 ### 1. Add the dependency
 
-clooq is unpublished (see [Status / roadmap](#status--roadmap)), so depend on a
-checkout for now. In your project's `deps.edn`:
+clooq is on [Clojars](https://clojars.org/net.clojars.shevchuk/clooq). In your project's
+`deps.edn`:
 
 ```clojure
-{:deps {clooq/clooq              {:local/root "../clooq"}   ; path to this repository
-        org.postgresql/postgresql {:mvn/version "42.7.7"}}}  ; the JDBC driver
+{:deps {net.clojars.shevchuk/clooq {:mvn/version "0.0.1"}
+        org.postgresql/postgresql   {:mvn/version "42.7.7"}}}  ; the JDBC driver
 ```
 
-HoneySQL, next.jdbc and malli come in with clooq. Add
-`org.clojure/test.check` to your test alias if you want
-[generated test data](#malli). A `:local/root` path only works on the machine that
-has the checkout; for CI and teammates, depend on a git revision
-(`{:git/url "<repository url>" :git/sha "<sha>"}`) or a published jar.
+clooq needs Clojure 1.11 or newer. HoneySQL, next.jdbc, malli and clojure.data.json (the default
+codec for json/jsonb columns) come in with clooq; the JDBC
+driver is yours to choose. Add `org.clojure/test.check` to your test alias if you want
+[generated test data](#malli).
+
+To use a checkout instead (to try a change, for example), depend on its path:
+`clooq/clooq {:local/root "../clooq"}`, or on a revision of the repository:
+`io.github.shevchuk/clooq {:git/url "https://github.com/shevchuk/clooq" :git/sha "<sha>"}`.
 
 ### 2. Add aliases for generation and the drift check
 
@@ -2206,14 +2211,25 @@ Diagram source: [`docs/architecture.puml`](docs/architecture.puml).
 ```
 
 `q/execute!` / `q/execute-one!` take a query map or a `Prepared`. Query maps are
-prepared and cached. Options:
+prepared and cached by their shape: values next to a column (comparisons, `LIKE`, `IN`, `BETWEEN`,
+`SET`, `VALUES`, `DO UPDATE SET`) and `LIMIT`/`OFFSET` become parameters, so a new value reuses the
+cached query. A value that meets no column (`[:= [:lower users/email] "x"]`) stays part of the
+cached shape: for such queries with many different values, use `q/prepare` and `q/param`. Options:
 - `:params`: values for the named parameters.
-- `:keys`: the key strategy.
+- `:keys`: the key strategy. Queries are cached per strategy: define a function once with `def`
+  (a new `fn` at every call never hits the cache; `clooq.keys/prefixed` with the same arguments
+  returns the same function).
 - `:overrides`: `{column schema}`.
-- `:decode? false`: get the values as read from JDBC.
+- `:decode? false`: skip decoding by the result schema; values come as clooq's row reader produces
+  them (java.time, vectors, json as text, for json columns and json expressions alike).
 - `:validate? true`: check the rows against the inferred schema.
-- `:format`: HoneySQL options.
+- `:format`: HoneySQL options. With `{:inline true}` values are written into the SQL text:
+  nothing is lifted into a parameter, and a named parameter is an error (`q/prepare` has no
+  value for it yet).
 - Anything else is passed to next.jdbc.
+
+`q/format` also takes the values of named parameters, as HoneySQL's `:params`:
+`(q/format query {:params {:id 1}})`.
 
 ## Two styles, one validator
 
@@ -2292,8 +2308,11 @@ them:
 
 Things to know:
 - **Link columns.** The columns the relation links on (`users.id`,
-  `orders.user_id`) are selected automatically when you didn't select them. They
-  are removed again afterwards, so rows have the shape you asked for.
+  `orders.user_id`) are selected again under private aliases, read through those
+  (never through the columns' own keys, which can collide), and removed afterwards,
+  so rows have the shape you asked for.
+- **`q/execute-one!`** limits the parent query to one row (unless it has a LIMIT), so
+  related rows are fetched for that row only.
 - **Options.** `:query` is a fragment for the related rows: WHERE, ORDER BY,
   SELECT, LIMIT … (a LIMIT applies to all related rows together, not per parent).
   `:as` names the key, `:fk` / `:kind` pick the relation, `:with` nests further.
@@ -2303,7 +2322,16 @@ Things to know:
 - **Problems are data.** Missing or ambiguous relations, and errors in a
   relation's own query, show up in `q/validate` like other problems.
 - **Composite foreign keys** match on all their columns.
-- **GROUP BY.** A parent query with GROUP BY must select its link columns itself.
+- **GROUP BY and DISTINCT.** A parent query with GROUP BY must group by its link columns.
+  `q/with` on a `SELECT DISTINCT` (or `DISTINCT ON`) query is an error
+  (`:distinct-with-relations`): the link columns it selects would change which rows are
+  distinct. The query needs a `:select` (`:with-needs-select`): the link columns are added to it.
+- **Key clashes.** If a relation's key is also the key of a selected column (selecting
+  `post.author` and `(q/with author)`), it's an error (`:relation-key-conflict`); name the
+  relation with `:as`; so is giving two relations the same key.
+- **Query shapes.** The list of link values is padded to the next power of two (the last value
+  repeated), so queries for 1 to 1000 parents use a handful of cached shapes. Ad hoc `IN` lists
+  of 3 to 1024 values are padded the same way.
 
 ## Keys
 
@@ -2317,7 +2345,16 @@ Things to know:
 
 The same option works for every schema function (`cm/row`, `cm/insert`, `cm/result`, …).
 So rows and schemas always agree. INSERT/UPDATE maps accept keys in any of these
-styles.
+styles (`:manager-id`, `:managerId`, `:addr-1` for a column `addr1`), and they are rendered
+as the real column name.
+
+A table outside the default schema is named with its schema: `audit.users` gives
+`:audit.users/id`, so it can't collide with `users`. A strategy function receives that
+name as its `table` argument.
+
+A prepared query fixes `:keys`, `:overrides` and `:format` when it is made: pass them to
+`q/prepare`. Passing a different value to `q/execute!` is an error; passing the same value
+(or one that means the same, like `{:keys :default}` or `{:format {}}`) is fine.
 
 ## The database boundary
 
@@ -2326,13 +2363,29 @@ styles.
 | timestamptz | `Instant` (sent as `OffsetDateTime`) | `Instant` |
 | timestamp / date / time / timetz | `LocalDateTime` / `LocalDate` / `LocalTime` / `OffsetTime` | same, read without loss |
 | enum | string, `CAST(? AS mood)`, checked against the labels | string |
-| array | vector: `CAST(ARRAY[?, …] AS t[])`; a parameter is sent as a PG array literal | vector |
+| array | vector (nested for more dimensions). `q/format` and `q/prepare` render a literal as `CAST(ARRAY[?, …] AS t[])`; `q/execute!` of a query map and named parameters send the vector as one PG array literal, `CAST(? AS t[])`. The stored value is the same. A vector that holds a column or an expression always stays `ARRAY[…]` | vector, each element read like a column of its type (bytea elements as byte arrays) |
 | json / jsonb | any Clojure data, sent as JSON text with a cast | Clojure data (keyword keys) |
 | real | `Double` | `Double`, widened without float noise |
 | numeric(p,s) | number, checked against p and s | `BigDecimal` |
+| bit(n) / varbit, and arrays of them | a string of 0s and 1s, sent as `CAST(? AS varbit)` (`varbit[]` for arrays) | string |
+| money | a string or a number, sent as `CAST(? AS money)`; compared with a string or a number the same way | string (the text form depends on the server's locale) |
 
-JSON goes through jsonista, clojure.data.json or cheshire, whichever is on the
-classpath, or a codec set with `clooq.json/set-codec!`.
+Values PostgreSQL accepts are accepted as written: any number for a float column, a `BigInt`
+for an integer column, an `OffsetDateTime`, `ZonedDateTime` or `java.util.Date` for timestamptz.
+Lengths count characters as PostgreSQL does (an emoji is one).
+
+Known limits: a `bit(n)[]` column can be written but not compared with a literal (PostgreSQL has
+no operator for `bit[] = varbit[]`); json elements of arrays with two or more dimensions are read as JSON text (one
+dimension is decoded); a map next to a json column is always data, so a subquery written as a
+bare map can't be compared with or assigned to a json column (wrap it in `[:raw ...]`); a plain
+`java.util.Date` can't be compared with a `timestamp` or `date` column (the driver can't bind it:
+use a `LocalDateTime`, a `java.sql.Timestamp` or an `Instant` for timestamptz). Arrays of three or
+more dimensions are read from their text when the driver's result set can't read them.
+
+JSON goes through jsonista or cheshire when one is on the classpath, otherwise through
+clojure.data.json, which comes with clooq; or through a codec set with `clooq.json/set-codec!`.
+Namespaced keys keep their namespace (`:user/id` is stored as `"user/id"`), and sets are
+stored as arrays.
 
 ## Malli
 
@@ -2371,17 +2424,45 @@ Beyond keeping code and database in sync:
 
 ```bash
 # introspect -> resources/clooq/schema.edn -> src/myapp/db/*.clj
-clojure -X:postgres:gen :jdbc-url '"jdbc:postgresql://localhost/app?user=app"' :ns-prefix myapp.db
+clojure -X:clooq/gen :jdbc-url '"jdbc:postgresql://localhost/app?user=app"' :ns-prefix myapp.db
 
 # regenerate code from the snapshot, no database needed
-clojure -X:codegen :ns-prefix myapp.db
+clojure -X:clooq/regen :ns-prefix myapp.db
 ```
 
 Options:
 - `:schemas`: which schemas to read.
 - `:include` / `:exclude`: table-name regexes.
 - `:snapshot`: the path (default `resources/clooq/schema.edn`).
-- `:clean? false`: keep the files of dropped tables.
+- `:table-types`: JDBC table types to read (default `["TABLE" "PARTITIONED TABLE" "VIEW"]`; add
+  `"MATERIALIZED VIEW"` or `"FOREIGN TABLE"` to read those).
+- `:clean?`: delete the generated files of tables that are gone. On by default, off when
+  `:include`, `:exclude`, `:schemas` or `:table-types` limit what was read (the other files
+  belong to tables that were just not read).
+
+A run that limits what is read updates only its tables in the snapshot, drops the tables of the
+part it read that are gone, and keeps the others, so a later `generate-from-snapshot!` still knows
+every table. Two details: the snapshot doesn't tell a table from a partitioned table, so a
+`:table-types` run removes dropped tables only when it names both `"TABLE"` and
+`"PARTITIONED TABLE"`; and a run without `:partitions? true` removes partitions that an earlier
+run with it had added. With no snapshot yet, the one it writes
+is marked `:partial?`, and generating from a partial snapshot deletes nothing unless you pass
+`:clean? true`.
+
+Tables whose names map to the same namespace (`UserRoles` and `user_roles`), and columns
+whose names map to the same var (`user_id` and `userId`), get a short tag derived from their
+own name: `user-roles-<tag>`. It doesn't depend on their order, so adding or dropping one
+never makes another name point elsewhere. Names in any script are kept (`таблица`).
+
+Introspection reads the type of each column through its OID, so enum labels and type names
+don't depend on the connection's `search_path`. A type from another schema keeps its own name
+even when it looks like a built-in (an enum called `string` is an enum, not text); a domain over
+an enum is written like the enum. It is developed and tested on PostgreSQL 18; the catalog
+queries adapt to older servers (generated columns from 12, identity columns from 10) but that is
+not tested. Partitioned tables are read and their
+partitions are not (`:partitions? true` reads them too). Generated columns
+(`GENERATED ALWAYS AS`, also `GENERATED ALWAYS AS IDENTITY`) are marked `:generated?`: they are left out of insert schemas and
+test data, and writing one is an error. The snapshot carries a `:format-version`.
 
 Without code generation, use the snapshot at runtime:
 
@@ -2391,8 +2472,8 @@ Without code generation, use the snapshot at runtime:
 ```
 
 Generated namespaces are plain `def`s of the same data. Introspection uses JDBC
-`DatabaseMetaData`, plus `pg_enum` on PostgreSQL. The `public`/`main`/`dbo`
-schemas are rendered unqualified, other schemas become `myapp.db.<schema>.<table>`.
+`DatabaseMetaData`, plus the PostgreSQL catalog for types, enums and partitions. The
+`public` schema is rendered unqualified, other schemas become `myapp.db.<schema>.<table>`.
 
 The drift check is described in [How the check works](#how-the-check-works).
 
@@ -2428,7 +2509,7 @@ clooq: generated code does NOT match the database (regenerate it with clooq.code
 
 It compares:
 - **Tables:** present, missing or gone.
-- **Columns:** name, type, size/precision, nullability, default, enum labels,
+- **Columns:** name, type, size/precision, nullability, whether there is a default, enum labels,
   array element type.
 - **Keys:** primary, unique and foreign keys.
 - **Generated files:** files that were edited by hand.
@@ -2446,12 +2527,13 @@ To check migrations, apply them to an empty database and run the check:
 ```bash
 createdb app_ci
 your-migration-tool migrate --url postgresql://localhost/app_ci   # Flyway, Liquibase, migratus, ragtime, ...
-clojure -X:postgres:check :jdbc-url '"jdbc:postgresql://localhost/app_ci"' :ns-prefix myapp.db
+clojure -X:clooq/check :jdbc-url '"jdbc:postgresql://localhost/app_ci"' :ns-prefix myapp.db
 ```
 
 The database applies the migrations itself, so any migration tool and any DDL
 works. The cost: generating and checking need a running database. Regenerating
-from the snapshot (`clojure -X:codegen`) doesn't.
+from the snapshot (`clojure -X:clooq/regen`) doesn't. The `:clooq/...` aliases are the ones
+from [Getting started](#getting-started).
 
 **Not covered:**
 - Queries written with plain keywords (`:users.email`) and SQL inside `q/raw`.
@@ -2512,7 +2594,7 @@ prints a report. One run on a laptop:
 |---|---|
 | Fetch one row by primary key: next.jdbc | 5.0 µs |
 | Fetch one row by primary key: clooq, prepared | 5.1 µs |
-| Fetch one row by primary key: clooq, ad hoc query (cached) | 10.0 µs |
+| Fetch one row by primary key: clooq, ad hoc query, a new id each call (cached by shape) | about 1.9× next.jdbc (another run) |
 | Read 10,000 rows × 6 columns: next.jdbc `as-maps` | 5.57 ms |
 | Read 10,000 rows × 6 columns: clooq, decoded | 5.86 ms |
 | 500 users with their orders: a query per user (N+1) | 8.07 ms |
@@ -2548,7 +2630,7 @@ differ in nearly every design decision:
 | Value conversion | Hand-written `prepare` / `transform` per entity | Derived from column types: one malli transformer, both directions |
 | Result shapes | Unknown | Inferred per query, outer-join NULLs included; validated on request |
 | Relations | Declared (`has-many`, `belongs-to`, `many-to-many`), fetched with `with` | Derived from foreign keys, fetched with `q/with`: one query per relation, nested, schema-checked; no many-to-many shortcut yet |
-| Connections | Global `defdb` with a built-in C3P0 pool | Any next.jdbc connectable; no global state |
+| Connections | Global `defdb` with a built-in C3P0 pool | Any next.jdbc connectable; no global configuration |
 | JDBC layer | clojure.java.jdbc | next.jdbc |
 | API schemas, test data | — | Insert/patch/result schemas, a named registry, generators |
 | Databases | Many (MySQL, PostgreSQL, Oracle, …) | PostgreSQL only (H2 used in tests) |
@@ -2563,7 +2645,7 @@ Why Korma faded, and what clooq does about each reason:
    from the database and checks for drift. The cost is a code-generation step,
    which Korma didn't need.
 4. **Global configuration and macros** made Korma code hard to compose and test.
-   clooq uses functions over data and has no global state.
+   clooq uses functions over data and has no global configuration (only internal caches).
 
 What Korma still does better:
 - **Faster to start:** `(defentity users)` and you're running. A clooq snapshot
@@ -2600,8 +2682,46 @@ clojure -T:build jar   # target/clooq-0.0.1.jar (the version lives in build.clj)
 pg-down
 ```
 
-The PostgreSQL tests run only when `CLOOQ_PG_URL` is set. The dev shell sets it.
+The PostgreSQL tests run only when `CLOOQ_PG_URL` is set. The dev shell sets it. In CI, also
+set `CLOOQ_REQUIRE_PG=1`: then a missing `CLOOQ_PG_URL` fails the run instead of skipping
+those tests.
 The tests recreate the `public` and `billing` schemas of that database.
+
+## Releasing
+
+For maintainers. A version on Clojars can never be replaced or removed, so releases go through
+checks: `clojure -T:build deploy` refuses to run unless the working tree is clean and the tag
+`v<version>` points at the commit being released.
+
+1. Set `version` in `build.clj`. Run the tests, with `CLOOQ_PG_URL` set so the PostgreSQL
+   tests run too (see [Development](#development)).
+2. Commit, then tag that commit: `git tag -a v0.0.1 -m v0.0.1`. The pom's SCM entry points at
+   this tag. Push the commit and the tag.
+3. Create a deploy token at clojars.org (Dashboard, Deploy Tokens). A token scoped to the group
+   `net.clojars.shevchuk` works for a first release, when the artifact doesn't exist yet. Clojars
+   no longer accepts your password for deploys. Keep the token out of the repository.
+4. Check, then deploy:
+
+   ```bash
+   CLOJARS_USERNAME=<your clojars user> CLOJARS_PASSWORD=<deploy token> clojure -T:build check
+   CLOJARS_USERNAME=<your clojars user> CLOJARS_PASSWORD=<deploy token> clojure -T:build deploy
+   ```
+
+   `check` runs the release checks and builds nothing; `deploy` runs them again, builds the jar
+   and pushes it.
+
+   A maintainer may keep a local helper, `scripts/deploy_to_clojars.sh`, that reads the
+   credentials from `~/.clojars` and asks before deploying. It is git-ignored, so it isn't
+   part of the repository.
+
+To look at the artifact first without publishing, `clojure -T:build jar` writes
+`target/clooq-<version>.jar` and `clojure -T:build install` puts it in your local `~/.m2`
+(remove `~/.m2/repository/net/clojars/shevchuk` afterwards, so it can't hide the published one).
+
+## License
+
+Copyright © 2026 Mike Shevchuk. Distributed under the Eclipse Public License 1.0, the same
+license as Clojure. See [LICENSE](LICENSE).
 
 ## Status / roadmap
 
