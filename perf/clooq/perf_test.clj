@@ -169,10 +169,13 @@
                                       (q/where (q/= (u "id") (q/param :id)))))
         prepared (record! "fetch one row by primary key" "clooq prepared"
                           (measure #(q/execute-one! *ds* p {:params {:id 42}}) 2000))
-        adhoc    (record! "fetch one row by primary key" "clooq ad hoc (cached)"
+        ;; a new id on every call, more than the cache holds entries (2048): ad hoc queries
+        ;; are cached by shape, not by value (ids past the last row just find nothing)
+        n        (atom 0)
+        adhoc    (record! "fetch one row by primary key" "clooq ad hoc (cached by shape)"
                           (measure #(q/execute-one! *ds* (q/select [(u "id") (u "email") (u "created_at")]
                                                                    (q/from users)
-                                                                   (q/where (q/= (u "id") 42))))
+                                                                   (q/where (q/= (u "id") (swap! n inc)))))
                                    2000))]
     (testing "a prepared clooq query adds little to a hand-written next.jdbc call"
       (is (< prepared (* 2 plain)) (str "prepared " (fmt-ns prepared) " vs next.jdbc " (fmt-ns plain))))

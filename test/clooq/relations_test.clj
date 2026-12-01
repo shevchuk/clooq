@@ -2,8 +2,10 @@
   "q/with: related rows through foreign keys, on H2 with introspected FKs."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [next.jdbc :as jdbc]
+            [next.jdbc.result-set]
             [clooq.core :as q]
             [clooq.introspect :as introspect]
+            [clooq.keys :as keys]
             [clooq.malli :as cm]
             [clooq.relations :as rel]
             [clooq.schema :as s]))
@@ -21,6 +23,10 @@
    "CREATE TABLE shipments (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, line_no INT NOT NULL,
                             carrier VARCHAR(20) NOT NULL,
                             FOREIGN KEY (order_id, line_no) REFERENCES order_items(order_id, line_no))"
+   "CREATE TABLE author (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)"
+   "CREATE TABLE post (id INT PRIMARY KEY, author INT REFERENCES author(id), title VARCHAR(20) NOT NULL)"
+   "INSERT INTO author VALUES (1, 'ann'), (2, 'bob')"
+   "INSERT INTO post VALUES (10, 1, 'p10'), (11, 2, 'p11'), (12, NULL, 'p12')"
    "INSERT INTO users VALUES (1, 'ann@x.io', NULL), (2, 'bob@x.io', 1), (3, 'cid@x.io', 1)"
    "INSERT INTO addresses VALUES (10, 'Oslo'), (11, 'Rome')"
    "INSERT INTO orders VALUES (100, 1, 10, 11, 30.00), (101, 1, NULL, 10, 5.00), (102, 2, 11, 11, 12.50)"
@@ -65,7 +71,72 @@
       (is (= 30.00M (-> rows first :users/orders first :orders/total))))
     (testing "one query for the users, one for all their orders: no N+1"
       (is (= 2 (count @log)))
-      (is (re-find #"WHERE orders.user_id IN \(\?, \?, \?\)" (second @log))))))
+      (is (re-find #"WHERE orders.user_id IN \(\?, \?, \?, \?\)" (second @log))
+          "3 parents: the list is padded to 4 so lists of many lengths share a few query shapes"))))
+
+(deftest link-values-are-never-read-through-colliding-keys
+  (testing "unqualified keys over a join: users.id and orders.id are both :id"
+    (let [rows (q/execute! *ds* (q/select [(c "users" "id") (c "users" "email") (c "orders" "id")]
+                                          (q/from (t "users"))
+                                          (q/join (t "orders") (q/on-fk (t "orders") (t "users")))
+                                          (q/with (t "orders") {:as :all-orders
+                                                                :query (q/query (q/select [(c "orders" "total")])
+                                                                                (q/order-by (c "orders" "id")))})
+                                          (q/order-by (c "orders" "id")))
+                           {:keys :unqualified})]
+      (is (= [["ann@x.io" [30.00M 5.00M]] ["ann@x.io" [30.00M 5.00M]] ["bob@x.io" [12.50M]]]
+             (map (juxt :email #(mapv :total (:all-orders %))) rows)))
+      (is (not-any? #(some (fn [k] (re-find #"clooq" (name k))) (keys %)) rows)
+          "the private link columns are removed")))
+  (testing "a self join: the parent is the alias in FROM, not the joined one"
+    (let [e    (s/aliased (t "users") :e)
+          m    (s/aliased (t "users") :m)
+          rows (q/execute! *ds* (q/select [(q/as (s/of e (c "users" "email")) :employee) (s/of m (c "users" "id"))]
+                                          (q/from e) (q/join m (q/on-fk e m))
+                                          (q/with (t "orders") {:query (q/query (q/select [(c "orders" "id")])
+                                                                                (q/order-by (c "orders" "id")))})
+                                          (q/order-by (s/of e (c "users" "id")))))]
+      (is (= [["bob@x.io" [102]] ["cid@x.io" []]]
+             (map (juxt :users/employee #(mapv :orders/id (:users/orders %))) rows))
+          "each employee gets their own orders, not their manager's")))
+  (testing "SELECT * keeps every column"
+    (let [row (first (q/execute! *ds* {:select [:*] :from [(t "users")] :where [:= (c "users" "id") 1]
+                                       :clooq/with [{:table (t "orders")}]}))]
+      (is (= 1 (:users/id row)))
+      (is (= 2 (count (:users/orders row))))))
+  (testing "a foreign key column named like the table it references"
+    (is (= [["p10" "ann"] ["p11" "bob"] ["p12" nil]]
+           (map (juxt :post/title (comp :author/name :post/author))
+                (q/execute! *ds* (q/select [(c "post" "title")] (q/from (t "post")) (q/with (t "author"))
+                                           (q/order-by (c "post" "id"))))))))
+  (testing "a relation key that is also a selected column's key is an error, not an overwrite"
+    (is (= :relation-key-conflict
+           (try (q/execute! *ds* (q/select [(c "post" "author")] (q/from (t "post")) (q/with (t "author"))))
+                nil
+                (catch clojure.lang.ExceptionInfo ex (:clooq/error (ex-data ex))))))
+    (is (= 3 (count (q/execute! *ds* (q/select [(c "post" "author")] (q/from (t "post"))
+                                               (q/with (t "author") {:as :writer})))))
+        ":as resolves it"))
+  (testing "a custom :builder-fn still gets the relations"
+    (is (= [2 1 0]
+           (map #(count (:users/orders %))
+                (q/execute! *ds* (q/select [(c "users" "email")] (q/from (t "users")) (q/with (t "orders"))
+                                           (q/order-by (c "users" "id")))
+                            {:builder-fn next.jdbc.result-set/as-unqualified-maps})))))
+  (testing "a builder that drops the link columns is an error, not empty relations"
+    (let [drop-builder (fn [rs opts]
+                         (next.jdbc.result-set/as-modified-maps
+                          rs (assoc opts :qualifier-fn identity
+                                    :label-fn #(if (re-find #"clooq" %) "renamed" %))))]
+      (is (= :link-column-missing
+             (try (q/execute! *ds* (q/select [(c "users" "email")] (q/from (t "users")) (q/with (t "orders")))
+                              {:builder-fn drop-builder})
+                  nil
+                  (catch clojure.lang.ExceptionInfo ex (:clooq/error (ex-data ex))))))))
+  (testing "SELECT DISTINCT with q/with is reported"
+    (is (= [:distinct-with-relations]
+           (mapv :clooq/error (q/validate (q/select-distinct [(c "users" "email")] (q/from (t "users"))
+                                                             (q/with (t "orders")))))))))
 
 (deftest belongs-to
   (let [rows (q/execute! *ds* (q/select [(c "orders" "id")] (q/from (t "orders"))
@@ -186,3 +257,81 @@
     (is (= :one (:kind (:relation (rel/resolve-relation orders {:table users})))))
     (is (= :no-parent-table (:clooq/error (:problem (rel/resolve-relation nil {:table users})))))
     (is (= :invalid-relation (:clooq/error (:problem (rel/resolve-relation users {:table :orders})))))))
+
+(deftest prepared-queries-keep-their-options
+  (let [p (q/prepare (q/select [(c "users" "email")] (q/from (t "users")) (q/where (q/= (c "users" "id") 1))))]
+    (is (= :conflicting-option
+           (try (q/execute-one! *ds* p {:keys :unqualified}) nil
+                (catch clojure.lang.ExceptionInfo e (:clooq/error (ex-data e)))))
+        "an option the Prepared fixed differently is an error, not silently ignored")
+    (is (= {:users/email "ann@x.io"} (q/execute-one! *ds* p))))
+  (let [p (q/prepare (q/select [(c "users" "email")] (q/from (t "users")) (q/where (q/= (c "users" "id") 1))
+                               (q/with (t "orders") {:query (q/query (q/select [(c "orders" "id")]) (q/order-by (c "orders" "id")))}))
+                     {:keys :unqualified})]
+    (is (= {:email "ann@x.io" :orders [{:id 100} {:id 101}]} (q/execute-one! *ds* p))
+        "with relations, the prepared :keys are used")))
+
+(deftest options-equal-to-the-prepared-ones-are-accepted
+  (let [q1 (q/select [(c "users" "email")] (q/from (t "users")) (q/where (q/= (c "users" "id") 1)))
+        p  (q/prepare q1)
+        kind (fn [thunk] (try (thunk) nil (catch clojure.lang.ExceptionInfo e (:clooq/error (ex-data e)))))]
+    (testing "options that mean what the Prepared has are not a conflict"
+      (is (nil? (kind #(q/execute! *ds* p {:keys :default}))))
+      (is (nil? (kind #(q/execute! *ds* p {:keys nil :format {} :overrides {}}))))
+      (is (= :conflicting-option (kind #(q/execute! *ds* p {:keys :kebab}))) "a different one still is")
+      (is (= :conflicting-option (kind #(q/execute! *ds* p {:format {:quoted true}})))))
+    (testing "equal prefixed strategies are equal"
+      (is (identical? (keys/prefixed "myapp") (keys/prefixed "myapp")))
+      (is (identical? (keys/prefixed "myapp" keys/kebab) (keys/prefixed "myapp" keys/kebab)))
+      (let [p2 (q/prepare q1 {:keys (keys/prefixed "myapp")})]
+        (is (= [{:myapp.users/email "ann@x.io"}] (q/execute! *ds* p2 {:keys (keys/prefixed "myapp")})))
+        (is (= :conflicting-option (kind #(q/execute! *ds* p2 {:keys (keys/prefixed "other")}))))))))
+
+(deftest execute-one-with-relations-reads-one-parent
+  (let [[ds log] (counting)]
+    (is (= "ann@x.io" (:users/email (q/execute-one! ds (q/select [(c "users" "email")] (q/from (t "users"))
+                                                                 (q/order-by (c "users" "id")) (q/with (t "orders")))))))
+    (is (re-find #"LIMIT" (first @log)) "the parent query is limited to one row")
+    (is (re-find #"IN \(\?\)" (second @log)) "children are fetched for that row only")))
+
+(deftest relations-need-distinct-keys-and-a-select
+  (let [kind (fn [thunk] (try (thunk) nil (catch clojure.lang.ExceptionInfo e (:clooq/error (ex-data e)))))]
+    (is (= :relation-key-conflict
+           (kind #(q/execute! *ds* (q/select [(c "users" "email")] (q/from (t "users"))
+                                             (q/with (t "orders")) (q/with (t "orders"))))))
+        "two relations with the same key would overwrite each other")
+    (is (= [{:users/email "ann@x.io" :a [100 101] :b [100 101]}]
+           (map #(-> % (update :a (partial mapv :orders/id)) (update :b (partial mapv :orders/id)))
+                (q/execute! *ds* (q/select [(c "users" "email")] (q/from (t "users")) (q/where (q/= (c "users" "id") 1))
+                                           (q/with (t "orders") {:as :a :query (q/order-by (c "orders" "id"))})
+                                           (q/with (t "orders") {:as :b :query (q/order-by (c "orders" "id"))})))))
+        "named apart they work")
+    (is (= :with-needs-select
+           (kind #(q/execute! *ds* (merge {:from [(t "users")]} (q/with (t "orders"))))))
+        "no :select to add the link columns to")))
+
+(deftest inline-format-with-literals
+  (is (= [{:users/id 1}]
+         (q/execute! *ds* (q/select [(c "users" "id")] (q/from (t "users")) (q/where (q/= (c "users" "id") 1)))
+                     {:format {:inline true}}))
+      "literals are written into the SQL, not lifted into parameters")
+  (is (= [{:users/id 2}]
+         (q/execute! *ds* (q/select [(c "users" "id")] (q/from (t "users")) (q/order-by (c "users" "id")) (q/limit 1) (q/offset 1))
+                     {:format {:inline true}})))
+  (is (= :inline-with-params
+         (try (q/prepare (q/select [(c "users" "id")] (q/from (t "users")) (q/where (q/= (c "users" "id") (q/param :id))))
+                         {:format {:inline true}})
+              nil
+              (catch clojure.lang.ExceptionInfo e (:clooq/error (ex-data e)))))
+      "a parameter's value comes at execution, too late to be written into the SQL"))
+
+(deftest relation-results-are-validated-by-shape
+  (q/clear-caches!)
+  (let [schemas @#'clooq.malli/schema-cache]
+    (dotimes [i 30]
+      (q/execute! *ds* (q/select [(c "users" "email")] (q/from (t "users"))
+                                 (q/where (q/> (c "users" "id") i))
+                                 (q/with (t "orders") {:query (q/where (q/> (c "orders" "total") i))}))
+                  {:validate? true}))
+    (is (< (.size ^java.util.Map schemas) 10)
+        "30 queries that differ in values don't add 30 compiled schemas")))

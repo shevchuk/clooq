@@ -17,9 +17,10 @@
 ;; scale       - fractional digits of :decimal columns
 ;; enum-values - allowed labels of :enum columns (and of :array of enum)
 ;; element-type - normalized element type of :array columns
+;; generated?  - computed by the database (GENERATED ALWAYS AS): can't be written
 (defrecord Column [table schema table-alias name type db-type
                    nullable? primary-key? has-default? auto-increment?
-                   size precision scale enum-values element-type])
+                   size precision scale enum-values element-type generated?])
 
 (defn table? [x] (instance? Table x))
 (defn column? [x] (instance? Column x))
@@ -38,7 +39,11 @@
    :json      #{:json :jsonb}
    :bytes     #{:bytes}
    :array     #{:array}
-   :enum      #{:enum}})
+   :enum      #{:enum}
+   ;; read as text whose format depends on the server's locale; a string or number
+   ;; literal next to it is cast to money, other columns can't be compared with it
+   :money     #{:money}
+   :bitstring #{:bitstring}})
 
 (def ^:private type->group
   (into {} (for [[g ts] type-groups, t ts] [t g])))
@@ -52,7 +57,8 @@
   {"int2" :smallint "smallint" :smallint "smallserial" :smallint "tinyint" :tinyint
    "int4" :integer "int" :integer "integer" :integer "serial" :integer "mediumint" :integer
    "int8" :bigint "bigint" :bigint "bigserial" :bigint
-   "numeric" :decimal "decimal" :decimal "decfloat" :decimal "money" :decimal
+   "numeric" :decimal "decimal" :decimal "decfloat" :decimal "money" :money
+   "varbit" :bitstring "bit varying" :bitstring
    "float4" :real "real" :real
    "float8" :double "float" :double "double" :double "double precision" :double
    "varchar" :varchar "character varying" :varchar "varchar2" :varchar "nvarchar" :varchar
@@ -136,7 +142,8 @@
       (= #{a b} #{:date :timestamp})
       ;; PostgreSQL enums and json accept string literals (clooq casts them)
       (= #{a b} #{:enum :text})
-      (= #{a b} #{:json :text})))
+      (= #{a b} #{:json :text})
+      (= #{a b} #{:bitstring :text})))
 
 ;; ---------------------------------------------------------------------------
 ;; Constructors
@@ -157,7 +164,8 @@
     :precision       (:precision c)
     :scale           (:scale c)
     :enum-values     (some-> (:enum-values c) vec)
-    :element-type    (:element-type c)}))
+    :element-type    (:element-type c)
+    :generated?      (boolean (:generated? c))}))
 
 (defn table
   "Build a Table from introspected table data:
@@ -237,6 +245,10 @@
   [schema-data]
   (into {} (map (fn [t] (let [tbl (table t)] [(qualifier tbl) tbl]))) (:tables schema-data)))
 
+(def snapshot-format-version
+  "Highest snapshot format version this clooq can read (see clooq.introspect/format-version)."
+  1)
+
 (defn read-snapshot
   "Read schema data from an EDN snapshot written by clooq.codegen: a file
   path, a java.io.File, a URL or a classpath resource name."
@@ -247,9 +259,15 @@
               (.isFile (java.io.File. (str source))) (.toURL (.toURI (java.io.File. (str source))))
               :else (or (clojure.java.io/resource (str source))
                         (throw (ex-info (str "Schema snapshot not found: " source)
-                                        {:clooq/error :snapshot-not-found :source source}))))]
-    (with-open [r (java.io.PushbackReader. (clojure.java.io/reader url))]
-      (clojure.edn/read r))))
+                                        {:clooq/error :snapshot-not-found :source source}))))
+        data (with-open [r (java.io.PushbackReader. (clojure.java.io/reader url))]
+               (clojure.edn/read r))
+        v    (:format-version data 1)]
+    (when (> v snapshot-format-version)
+      (throw (ex-info (str "Schema snapshot " source " has format version " v
+                           "; this clooq reads up to " snapshot-format-version ". Upgrade clooq.")
+                      {:clooq/error :snapshot-version :version v})))
+    data))
 
 (defn load-snapshot
   "Tables of an EDN snapshot, by qualified name (see `tables`). Use it at

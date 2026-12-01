@@ -21,39 +21,79 @@
     "catch" "finally" "new" "set!" "monitor-enter" "monitor-exit" "nil" "true" "false"})
 
 (defn kebab
-  "users_Table / userId / CREATED_AT -> users-table / user-id / created-at"
+  "users_Table / userId / CREATED_AT -> users-table / user-id / created-at.
+  Letters of any script are kept: таблица -> таблица."
   [s]
   (-> s
-      (str/replace #"([a-z0-9])([A-Z])" "$1-$2")
+      (str/replace #"([\p{Ll}\p{N}])(\p{Lu})" "$1-$2")
       str/lower-case
-      (str/replace #"[^a-z0-9]+" "-")
+      (str/replace #"[^\p{L}\p{N}]+" "-")
       (str/replace #"^-+|-+$" "")))
 
+(defn- name-tag
+  "Short tag derived from the original name only (not from its position),
+  used to tell apart names that become the same var or namespace."
+  [original]
+  (clojure.core/format "%04x" (bit-and (.hashCode (str original)) 0xffff)))
+
+(defn- disambiguate
+  "Map original -> unique name. Names whose base form (f original) is shared
+  by several originals all get `<base>-<tag of the original>`, so adding or
+  dropping one of them never makes a remaining name point elsewhere."
+  [originals f]
+  (let [bases  (into {} (map (juxt identity f)) originals)
+        shared (into #{} (keep (fn [[b n]] (when (> n 1) b))) (frequencies (vals bases)))]
+    (first
+     (reduce (fn [[acc seen] o]
+               (let [b (bases o)
+                     v (if (shared b) (str b "-" (name-tag o)) b)
+                     v (loop [v v i 2] (if (seen v) (recur (str v "-" i) (inc i)) v))]
+                 [(assoc acc o v) (conj seen v)]))
+             [(array-map) #{}]
+             originals))))
+
 (defn- column-var-names
-  "Map column name -> unique, valid var name."
+  "Map column name -> unique, valid var name. user_id and \"userId\" both
+  kebab to user-id; then both get a tag from their own name instead."
   [columns]
-  (first
-   (reduce (fn [[acc seen] {:keys [name]}]
-             (let [base (kebab name)
-                   base (cond (str/blank? base) "col"
-                              (re-matches #"\d.*" base) (str "c-" base)
-                              (reserved-names base) (str base "-col")
-                              :else base)
-                   v    (loop [v base i 2] (if (seen v) (recur (str base "-" i) (inc i)) v))]
-               [(assoc acc name v) (conj seen v)]))
-           [(array-map) #{}]
-           columns)))
+  (disambiguate (map :name columns)
+                (fn [n]
+                  (let [base (kebab n)]
+                    (cond (str/blank? base) "col"
+                          (re-matches #"\d.*" base) (str "c-" base)
+                          (reserved-names base) (str base "-col")
+                          :else base)))))
+
+(defn- segment [s]
+  (let [k (kebab s)] (if (str/blank? k) (str "t-" (name-tag s)) k)))
+
+(defn- base-table-ns [ns-prefix {:keys [schema name]}]
+  (str/join "." (cond-> [(str ns-prefix)] schema (conj (segment schema)) true (conj (segment name)))))
+
+(defn table-namespaces
+  "{[schema name] ns-symbol} for all `tables`: tables whose names map to the
+  same namespace (\"UserRoles\" and user_roles) get a tag from their own name."
+  [ns-prefix tables]
+  (let [m (disambiguate (map (juxt :schema :name) tables)
+                        (fn [[schema name]] (base-table-ns ns-prefix {:schema schema :name name})))]
+    (update-vals m symbol)))
 
 (defn table-ns
-  "Namespace symbol for a table under `ns-prefix`."
-  [ns-prefix {:keys [schema name]}]
-  (symbol (str/join "." (cond-> [(str ns-prefix)] schema (conj (kebab schema)) true (conj (kebab name))))))
+  "Namespace symbol for one table under `ns-prefix` (see `table-namespaces`
+  for a whole schema, which also resolves collisions)."
+  [ns-prefix table]
+  (symbol (base-table-ns ns-prefix table)))
 
 (defn ns->path [out-dir ns-sym]
   (io/file out-dir (str (-> (str ns-sym) (str/replace "-" "_") (str/replace "." "/")) ".clj")))
 
 (defn- pprint-str [x]
+  ;; fixed print settings: a REPL's *print-length* would write "..." into code
   (binding [*print-namespace-maps* false
+            *print-length*         nil
+            *print-level*          nil
+            *print-meta*           false
+            *print-dup*            false
             pp/*print-right-margin* 100]
     (with-out-str (pp/pprint x))))
 
@@ -75,7 +115,11 @@
   (let [var-names (column-var-names (:columns table))]
     (str header "\n"
          "(ns " ns-sym "\n"
-         "  " (pr-str (str (if (= :view (:type table)) "View " "Table ")
+         "  " (pr-str (str (case (:type table)
+                             :view "View "
+                             :materialized-view "Materialized view "
+                             :foreign-table "Foreign table "
+                             "Table ")
                            (when (:schema table) (str (:schema table) "."))
                            (:name table)))
          "\n  (:refer-clojure :only [])\n"
@@ -110,16 +154,60 @@
   (when-not ns-prefix
     (throw (ex-info ":ns-prefix is required" {:clooq/error :missing-option}))))
 
+(defn- filtered?
+  "Did the introspection options select part of the database? (:include,
+  :exclude, :schemas, :table-types.) A filtered run sees only part of the
+  schema, so what it doesn't see is not gone."
+  [{:keys [include exclude schemas table-types]}]
+  (boolean (or (not-empty (str include)) (not-empty (str exclude))
+               (seq schemas) (seq table-types))))
+
+(defn- in-scope?
+  "(fn [table-data]): is a table of the part of the database that a filtered
+  run reads (:schemas, :include, :exclude, :table-types)? Tables that are in
+  scope but weren't found are gone; those outside it are not known."
+  [{:keys [schemas table-types default-schemas] :as opts}]
+  (let [wanted?  (introspect/table-matcher opts)
+        schemas  (some-> (seq schemas) set)
+        defaults (or default-schemas introspect/default-schemas)
+        types    (set (or (seq table-types) introspect/default-table-types))]
+    (fn [t]
+      (boolean
+       (and (wanted? (:name t))
+            (or (nil? schemas)
+                (if (:schema t)
+                  (contains? schemas (:schema t))
+                  ;; an unqualified table is in one of the default schemas: in
+                  ;; scope only when the run read all of them
+                  (every? schemas defaults)))
+            (case (:type t)
+              :view              (contains? types "VIEW")
+              :materialized-view (contains? types "MATERIALIZED VIEW")
+              :foreign-table     (contains? types "FOREIGN TABLE")
+              ;; a table or a partitioned table (the snapshot doesn't say which)
+              (every? types ["TABLE" "PARTITIONED TABLE"])))))))
+
+(defn- clean-stale?
+  "Delete / report other generated files? Only when the whole schema was read."
+  [opts]
+  (if (contains? opts :clean?)
+    (boolean (:clean? opts))
+    (not (filtered? opts))))
+
 (defn generate-from-schema
   "Write namespaces for `schema` (output of clooq.introspect/introspect).
   Options: :ns-prefix (required), :out-dir (default \"src\"),
-  :clean? (default true — delete previously generated files for tables
-  that no longer exist), :snapshot (path to also write the schema EDN)."
-  [schema {:keys [ns-prefix out-dir clean? snapshot] :or {out-dir "src" clean? true}}]
+  :clean? (delete previously generated files of tables that are not in
+  `schema`; default true, except when the schema was read with :include,
+  :exclude, :schemas or :table-types, where the other files belong to tables
+  that were just not read), :snapshot (path to also write the schema EDN)."
+  [schema {:keys [ns-prefix out-dir snapshot] :or {out-dir "src"} :as opts}]
   (require-prefix! ns-prefix)
-  (let [written (vec (for [t (:tables schema)]
-                       (let [ns-sym (table-ns ns-prefix t)
-                             f      (ns->path out-dir ns-sym)]
+  (let [clean?  (clean-stale? opts)
+        nss     (table-namespaces ns-prefix (:tables schema))
+        written (vec (for [t (:tables schema)]
+                       (let [ns-sym (nss [(:schema t) (:name t)])
+                             f      ^java.io.File (ns->path out-dir ns-sym)]
                          (io/make-parents f)
                          (spit f (render-table ns-sym t))
                          (.getPath f))))
@@ -177,6 +265,8 @@
 (defn- qualified-name [{:keys [schema name]}]
   (if schema (str schema "." name) name))
 
+(declare snapshot-state)
+
 (defn check-schema
   "Compare the namespaces `generate-from-schema` would write for `schema`
   with the files on disk, without writing anything. Options as for
@@ -187,10 +277,11 @@
            :changed [{:file :table :changes [..]}] ; file content differs
            :stale   [{:file}]                    ; generated files of dropped tables
            :snapshot nil | :missing | :changed}"
-  [schema {:keys [ns-prefix out-dir snapshot] :or {out-dir "src"}}]
+  [schema {:keys [ns-prefix out-dir snapshot] :or {out-dir "src"} :as opts}]
   (require-prefix! ns-prefix)
-  (let [expected (for [t (:tables schema)]
-                   (let [ns-sym (table-ns ns-prefix t)]
+  (let [nss      (table-namespaces ns-prefix (:tables schema))
+        expected (for [t (:tables schema)]
+                   (let [ns-sym (nss [(:schema t) (:name t)])]
                      {:file (ns->path out-dir ns-sym) :table t :source (render-table ns-sym t)}))
         missing  (vec (for [{:keys [^java.io.File file table]} expected :when (not (.isFile file))]
                         {:file (.getPath file) :table (qualified-name table)}))
@@ -202,13 +293,10 @@
                            :table   (qualified-name table)
                            :changes (vec (or changes ["generated code differs (regenerate it)"]))})))
         keep     (into #{} (map #(.getPath ^java.io.File (:file %))) expected)
-        stale    (vec (for [^java.io.File f (generated-files out-dir ns-prefix)
+        stale    (vec (for [^java.io.File f (when (clean-stale? opts) (generated-files out-dir ns-prefix))
                             :when (not (keep (.getPath f)))]
                         {:file (.getPath f)}))
-        snap     (when snapshot
-                   (let [f (io/file snapshot)]
-                     (cond (not (.isFile f)) :missing
-                           (not= (pprint-str schema) (slurp f)) :changed)))]
+        snap     (when snapshot (snapshot-state schema (io/file snapshot) opts))]
     {:ok?      (and (empty? missing) (empty? changed) (empty? stale) (nil? snap))
      :missing  missing
      :changed  changed
@@ -254,6 +342,42 @@
 (defn- snapshot-path [opts]
   (or (:snapshot opts) default-snapshot))
 
+(defn- snapshot-state
+  "nil when the snapshot file matches `schema`, else :missing / :changed.
+  For a filtered read the snapshot holds more tables: the tables that were
+  read are compared, and a table in the scope of the run (see `in-scope?`)
+  that wasn't found counts as a change."
+  [schema ^java.io.File f opts]
+  (cond
+    (not (.isFile f)) :missing
+    ;; every table that was read must be in the snapshot as read, and every
+    ;; snapshot table the run should have found must have been read
+    (filtered? opts) (let [k      (juxt :schema :name)
+                           old    (:tables (s/read-snapshot f))
+                           by-key (into {} (map (juxt k identity)) old)
+                           fresh  (into #{} (map k) (:tables schema))
+                           scope? (in-scope? opts)]
+                       (when (or (some #(not= % (by-key (k %))) (:tables schema))
+                                 (some #(and (scope? %) (not (fresh (k %)))) old))
+                         :changed))
+    (not= (pprint-str schema) (slurp f)) :changed))
+
+(defn- merge-snapshot
+  "The snapshot after a filtered run: the tables that were read replace their
+  entries in the existing snapshot, tables in the scope of the run that were
+  not found are dropped (they are gone), the others stay. Without an existing
+  snapshot the result holds only what was read, flagged :partial?."
+  [old new opts]
+  (if old
+    (let [k      (juxt :schema :name)
+          fresh  (into #{} (map k) (:tables new))
+          scope? (in-scope? opts)]
+      (cond-> (assoc new :tables (->> (concat (remove #(or (fresh (k %)) (scope? %)) (:tables old)) (:tables new))
+                                      (sort-by (juxt #(or (:schema %) "") :name))
+                                      vec))
+        (:partial? old) (assoc :partial? true)))
+    (assoc new :partial? true)))
+
 (defn write-snapshot!
   "Write schema data as the EDN snapshot at `path`."
   [schema path]
@@ -263,12 +387,27 @@
 
 (defn snapshot!
   "Introspect a database and write the schema snapshot (EDN). Returns the
-  schema data. Options: connection, introspection and :snapshot (path,
-  default resources/clooq/schema.edn)."
+  schema data that was read. Options: connection, introspection and
+  :snapshot (path, default resources/clooq/schema.edn).
+
+  A run that reads only part of the database (:include, :exclude, :schemas,
+  :table-types) updates the snapshot's entries for the tables it read, drops
+  those of that part that it didn't find, and keeps the others; with no
+  snapshot yet, the one it writes is flagged :partial? (see
+  `generate-from-snapshot!`)."
   [opts]
   (let [schema (introspect/introspect (->datasource opts) opts)
-        path   (write-snapshot! schema (snapshot-path opts))]
-    (println (str "clooq: wrote schema snapshot " path " (" (count (:tables schema)) " tables)"))
+        path   (snapshot-path opts)
+        f      (io/file path)
+        out    (if (filtered? opts)
+                 (merge-snapshot (when (.isFile f) (s/read-snapshot f)) schema opts)
+                 schema)]
+    (write-snapshot! out path)
+    (println (str "clooq: wrote schema snapshot " path " (" (count (:tables out)) " tables"
+                  (when (not= (count (:tables out)) (count (:tables schema)))
+                    (str ", " (count (:tables schema)) " read"))
+                  (when (:partial? out) ", partial: not every table was read")
+                  ")"))
     schema))
 
 (defn- report-generated [result]
@@ -284,10 +423,14 @@
 
     clojure -X:codegen :ns-prefix myapp.db
 
-  Options: :snapshot (path or classpath resource), :ns-prefix, :out-dir, :clean?."
+  Options: :snapshot (path or classpath resource), :ns-prefix, :out-dir, :clean?.
+  A snapshot flagged :partial? (written by a filtered run, see `snapshot!`)
+  doesn't delete other generated files unless :clean? says so."
   [opts]
-  (report-generated
-   (generate-from-schema (s/read-snapshot (snapshot-path opts)) (dissoc opts :snapshot))))
+  (let [data (s/read-snapshot (snapshot-path opts))]
+    (report-generated
+     (generate-from-schema data (cond-> (dissoc opts :snapshot)
+                                  (and (:partial? data) (not (contains? opts :clean?))) (assoc :clean? false))))))
 
 (defn generate!
   "Introspect a database, write the snapshot, generate namespaces from it.

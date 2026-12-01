@@ -7,7 +7,7 @@
   (are [type-name expected] (= expected (s/normalize-type type-name))
     ;; PostgreSQL
     "int2" :smallint, "int4" :integer, "int8" :bigint, "serial" :integer, "bigserial" :bigint
-    "numeric" :decimal, "float4" :real, "float8" :double, "money" :decimal
+    "numeric" :decimal, "float4" :real, "float8" :double, "money" :money
     "varchar" :varchar, "bpchar" :char, "text" :text, "citext" :text, "name" :text
     "bool" :boolean, "timestamp" :timestamp, "timestamptz" :timestamptz
     "date" :date, "time" :time, "timetz" :timetz, "uuid" :uuid

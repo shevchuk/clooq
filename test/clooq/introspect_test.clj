@@ -54,6 +54,8 @@
            (details {:type :array :type-name "_mood"})))
     (is (= {:element-type :other} (details {:type :array :type-name "_geometry"})))))
 
+;; Only a fallback now: on PostgreSQL the labels come from each column's type OID
+;; (see postgres-introspection-edge-cases); this rule is used when no OIDs are available.
 (deftest ambiguous-enum-names
   (let [enums {["public" "status"] ["a"] ["billing" "status"] ["b"]}
         find  #'i/find-enum]

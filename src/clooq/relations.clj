@@ -77,7 +77,7 @@
   (strategy parent-table label)."
   [parent relation strategy]
   (or (get-in relation [:spec :as])
-      (strategy (:name parent) (label relation))))
+      (strategy (keys/table-name parent) (label relation))))
 
 (defn child-query
   "The query for the related rows (before the link condition is added):

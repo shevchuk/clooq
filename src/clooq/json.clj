@@ -1,7 +1,11 @@
 (ns clooq.json
   "JSON codec for json/jsonb columns: jsonista, clojure.data.json or
-  cheshire — whichever is on the classpath (in that order) — or one set
-  with `set-codec!`. Object keys are read as keywords.")
+  cheshire — whichever is on the classpath (in that order; clojure.data.json
+  is a dependency of clooq, so there is always one) — or one set with
+  `set-codec!`. Object keys are read as keywords; namespaced keywords are
+  written with their namespace (:user/id -> \"user/id\"), so they read back
+  the same; sets are written as arrays."
+  (:require [clojure.walk :as walk]))
 
 (defonce ^:private codec (atom nil))
 
@@ -35,5 +39,15 @@
                                        "clojure.data.json or cheshire, or call clooq.json/set-codec!")
                                   {:clooq/error :no-json-codec}))))))
 
+(defn- json-ready
+  "Keys as strings keeping their namespace, sets as vectors."
+  [v]
+  (walk/postwalk (fn [x]
+                   (cond
+                     (map? x) (into {} (map (fn [[k v]] [(if (keyword? k) (subs (str k) 1) k) v])) x)
+                     (set? x) (vec x)
+                     :else x))
+                 v))
+
 (defn read-json [s] (when s ((:read (current-codec)) s)))
-(defn write-json [v] ((:write (current-codec)) v))
+(defn write-json [v] ((:write (current-codec)) (json-ready v)))

@@ -6,6 +6,7 @@
             [clojure.test.check.properties :as prop]
             [malli.core :as m]
             [malli.generator :as mg]
+            [malli.json-schema :as json-schema]
             [clooq.malli :as cm]
             [clooq.malli.generator :as cg]
             [clooq.schema :as s]
@@ -188,3 +189,29 @@
   (testing "plain malli.generator works on clooq schemas (decimal generator registered)"
     (let [sch (cm/column (s/col every-type "dec"))]
       (is (every? #(m/validate sch %) (mg/sample sch {:size 50}))))))
+
+(def bits-and-money
+  (s/table
+   {:name "bm"
+    :columns [{:name "id" :type :integer :primary-key? true}
+              {:name "b4" :type :bitstring :db-type "bit" :size 4}
+              {:name "vb" :type :bitstring :db-type "varbit" :size 6}
+              {:name "vb_free" :type :bitstring :db-type "varbit"}
+              {:name "price" :type :money :db-type "money"}
+              {:name "opt_price" :type :money :db-type "money" :nullable? true}]
+    :primary-key ["id"]}))
+
+(deftest bit-strings-and-money
+  (let [rows (cg/sample-rows bits-and-money 100 {:keys :unqualified :seed 7})
+        schema (cm/insert bits-and-money {:keys :unqualified})]
+    (is (= 100 (count rows)))
+    (is (every? #(m/validate schema %) rows))
+    (is (every? #(re-matches #"[01]{4}" (:b4 %)) rows) "bit(n): exactly n bits")
+    (is (every? #(re-matches #"[01]{0,6}" (:vb %)) rows) "varbit(n): up to n")
+    (is (every? #(or (nil? (:opt_price %)) (decimal? (:opt_price %))) rows)))
+  (testing "plain malli.generator works on the schema too"
+    (is (seq (mg/sample (cm/insert bits-and-money {:keys :unqualified}) {:size 5 :seed 1}))))
+  (testing "JSON schema patterns are strings"
+    (let [js (json-schema/transform (cm/insert bits-and-money {:keys :unqualified}))]
+      (is (= {:type "string" :pattern "^[01]*$"} (get-in js [:definitions "clooq.bitstring"])))
+      (is (every? #(not (instance? java.util.regex.Pattern %)) (tree-seq coll? seq js))))))

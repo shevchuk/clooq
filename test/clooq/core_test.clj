@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.walk]
             [clooq.core :as q]
+            [clooq.malli]
             [clooq.schema :as s]
             [clooq.fixtures :refer [users orders u-id u-email u-age u-status
                                     u-created-at o-user-id o-total
@@ -140,6 +141,48 @@
            (q/format (q/insert-into users {u-email "a@b.c" u-age 1}
                                     (q/on-conflict u-email)
                                     {:do-update-set {:fields [u-age] :where (q/= u-status "active")}})))))
+  (testing "values of DO UPDATE SET are encoded for their columns, like SET's (R2-20)"
+    (is (= ["INSERT INTO tickets (code, mood) VALUES (?, CAST(? AS mood)) ON CONFLICT (code) DO UPDATE SET mood = CAST(? AS mood)"
+            "a" "happy" "sad"]
+           (q/format (q/insert-into tickets {t-code "a" t-mood "happy"} (q/on-conflict t-code)
+                                    {:do-update-set {t-mood "sad"}}))))
+    (is (= ["INSERT INTO tickets (code, mood) VALUES (?, CAST(? AS mood)) ON CONFLICT (code) DO UPDATE SET mood = CAST(? AS mood)"
+            "a" "happy" "sad"]
+           (q/format (q/insert-into tickets {t-code "a" t-mood "happy"} (q/on-conflict t-code)
+                                    {:do-update-set {:mood "sad"}}))))
+    (throws-kind? :invalid-enum-value
+                  (q/validate! (q/insert-into tickets {t-code "a" t-mood "happy"} (q/on-conflict t-code)
+                                              {:do-update-set {t-mood "nope"}}))))
+  (testing "every form that holds a {column value} map is treated the same"
+    (let [sql ["INSERT INTO tickets (code, mood) VALUES (?, CAST(? AS mood)) ON CONFLICT (code) DO UPDATE SET mood = CAST(? AS mood)"
+               "a" "happy" "sad"]
+          ins (fn [upd] (q/insert-into tickets {t-code "a" t-mood "happy"} (q/on-conflict t-code) upd))]
+      (is (= sql (q/format (ins (q/do-update-set {t-mood "sad"})))) "the helper with a map")
+      (is (= sql (q/format (ins {:do-update-set {:fields {t-mood "sad"}}}))) ":fields as a map")
+      (throws-kind? :invalid-enum-value (ins (q/do-update-set {t-mood "nope"})))
+      (throws-kind? :value-too-long (ins {:do-update-set {:fields {t-code "123456789"} :where [:= t-code "a"]}}))))
+  (testing "columns followed by a clause map (HoneySQL's own form) are not assignments"
+    (let [sql ["INSERT INTO users (email, age) VALUES (?, ?) ON CONFLICT (email) DO UPDATE SET age = EXCLUDED.age WHERE users.status = ?"
+               "a@b.c" 1 "active"]]
+      (is (= sql (q/format (q/insert-into users {u-email "a@b.c" u-age 1} (q/on-conflict u-email)
+                                          {:do-update-set [u-age {:where [:= u-status "active"]}]}))))
+      (is (= sql (q/format (q/insert-into users {u-email "a@b.c" u-age 1} (q/on-conflict u-email)
+                                          (q/do-update-set u-age {:where (q/= u-status "active")})))))))
+  (testing "EXCLUDED as an aliased table is in scope"
+    (let [ex (s/aliased users :excluded)]
+      (is (= [(str "INSERT INTO users (email, age) VALUES (?, ?) ON CONFLICT (email) "
+                   "DO UPDATE SET age = excluded.age WHERE users.age <> excluded.age")
+              "a@b.c" 1]
+             (q/format (q/insert-into users {u-email "a@b.c" u-age 1} (q/on-conflict u-email)
+                                      {:do-update-set {:fields {u-age (s/of ex u-age)}
+                                                       :where [:<> u-age (s/of ex u-age)]}}))))))
+  (testing "the WHERE of DO UPDATE SET is validated"
+    (throws-kind? :type-mismatch
+                  (q/insert-into users {u-email "a@b.c" u-age 1} (q/on-conflict u-email)
+                                 {:do-update-set {:fields [u-age] :where [:= u-age "x"]}}))
+    (throws-kind? :column-not-in-scope
+                  (q/insert-into users {u-email "a@b.c" u-age 1} (q/on-conflict u-email)
+                                 {:do-update-set {:fields [u-age] :where [:= o-total 1]}})))
   (testing "the plain column list is unchanged"
     (is (= ["INSERT INTO users (email, age) VALUES (?, ?) ON CONFLICT (email) DO UPDATE SET age = EXCLUDED.age"
             "a@b.c" 1]
@@ -218,6 +261,33 @@
   (testing "expressions are left alone"
     (is (= ["UPDATE docs SET tags = ARRAY_APPEND(docs.tags, ?)" "x"]
            (q/format (q/update docs (q/set {d-tags [:array_append d-tags "x"]}))))))
+  (testing "type names are rendered as identifiers, never as raw SQL"
+    (is (= "mood" (q/type-sql "mood")))
+    (is (= "\"Mood\"" (q/type-sql "Mood")) "mixed case keeps its case")
+    (is (= "\"order status\"" (q/type-sql "order status")))
+    (is (= "\"user\"" (q/type-sql "user")) "keywords are quoted")
+    (is (= "\"text)); DROP TABLE victim; --\"" (q/type-sql "text)); DROP TABLE victim; --")))
+    (is (= "\"a\"\"b\"" (q/type-sql "a\"b")) "an embedded quote is doubled")
+    (is (= "\"billing\".\"state\"" (q/type-sql "\"billing\".\"state\"")))
+    (is (= "\"we\"\"ird\".\"Mood\"[]" (q/type-sql "\"we\"\"ird\".\"_Mood\"" true)))
+    (is (= "\"Mood\"[]" (q/type-sql "_Mood" true)))
+    (is (= "\"\"\"x\"" (q/type-sql "\"x") ) "a malformed quoted name is one identifier"))
+  (testing "casts with such type names"
+    (let [t (s/table {:name "prisma"
+                      :columns [{:name "id" :type :integer :db-type "int4" :primary-key? true}
+                                {:name "mood" :type :enum :db-type "Mood" :enum-values ["happy" "sad"]}
+                                {:name "moods" :type :array :db-type "_Mood" :element-type :enum
+                                 :enum-values ["happy" "sad"] :nullable? true}
+                                {:name "st" :type :enum :db-type "text)); DROP TABLE victim; --"
+                                 :enum-values ["a"] :nullable? true}]})]
+      (is (= ["INSERT INTO prisma (id, mood) VALUES (?, CAST(? AS \"Mood\"))" 1 "happy"]
+             (q/format (q/insert-into t {(s/col t "id") 1 (s/col t "mood") "happy"}))))
+      (is (= ["SELECT prisma.id FROM prisma WHERE prisma.mood = CAST(? AS \"Mood\")" "sad"]
+             (q/format (q/select [(s/col t "id")] (q/from t) (q/where (q/= (s/col t "mood") "sad"))))))
+      (is (= ["UPDATE prisma SET moods = CAST(ARRAY[?] AS \"Mood\"[])" "sad"]
+             (q/format (q/update t (q/set {(s/col t "moods") ["sad"]})))))
+      (is (= ["INSERT INTO prisma (id, mood, st) VALUES (?, CAST(? AS \"Mood\"), CAST(? AS \"text)); DROP TABLE victim; --\"))" 1 "sad" "a"]
+             (q/format (q/insert-into t {(s/col t "id") 1 (s/col t "mood") "sad" (s/col t "st") "a"}))))))
   (testing "array-cast-type"
     (is (= "int4[]" (q/array-cast-type {:db-type "_int4"})))
     (is (= "\"billing\".\"state\"[]" (q/array-cast-type {:db-type "\"billing\".\"_state\""})))
@@ -327,8 +397,136 @@
 (deftest pg-array-literals
   (is (= "{}" (q/pg-array-literal [])))
   (is (= "{\"a\",NULL,\"b\\\"c\",\"d\\\\e\"}" (q/pg-array-literal ["a" nil "b\"c" "d\\e"])))
-  (is (= "{{\"1\",\"2\"},{\"3\",\"4\"}}" (q/pg-array-literal [[1 2] [3 4]]))))
+  (is (= "{{\"1\",\"2\"},{\"3\",\"4\"}}" (q/pg-array-literal [[1 2] [3 4]])))
+  (is (= "{\"\\\\x0102ff\",NULL,\"\\\\x\"}"
+         (q/pg-array-literal [(byte-array [1 2 -1]) nil (byte-array 0)]))
+      "bytea elements in hex format, not the byte array's toString"))
 
 (deftest dialect-options-pass-through
   (is (= ["SELECT \"users\".\"email\" FROM \"users\""]
          (q/format (q/select [u-email] (q/from users)) {:quoted true}))))
+
+(deftest order-by-forms
+  (is (= ["SELECT users.id FROM users ORDER BY users.id DESC"]
+         (q/format (q/select [u-id] (q/from users) (q/order-by [u-id :desc])))))
+  (is (= ["SELECT users.id FROM users ORDER BY users.age DESC NULLS LAST, users.id ASC"]
+         (q/format (q/select [u-id] (q/from users) (q/order-by u-age :desc :nulls-last u-id)))))
+  (is (= ["SELECT users.id FROM users ORDER BY users.age NULLS FIRST"]
+         (q/format (q/select [u-id] (q/from users) (q/order-by u-age :nulls-first)))))
+  (is (= ["SELECT users.id FROM users ORDER BY users.age ASC NULLS FIRST"]
+         (q/format (q/select [u-id] (q/from users) (q/order-by [u-age :asc :nulls-first])))))
+  (is (= ["SELECT users.id FROM users ORDER BY LOWER(users.email) ASC"]
+         (q/format (q/select [u-id] (q/from users) (q/order-by [:lower u-email]))))
+      "an expression vector is still an expression"))
+
+(deftest join-by-brings-tables-into-scope
+  (is (= [] (q/validate {:select [u-email o-total] :from [users]
+                         :join-by [:left-join [orders [:= o-user-id u-id]]]}))))
+
+(deftest keys-in-any-style-render-the-column-name
+  (is (= ["INSERT INTO \"users\" (\"email\", \"manager_id\") VALUES (?, ?)" "a@x.io" 1]
+         (q/format (q/insert-into users {:email "a@x.io" :manager-id 1}) {:quoted true})))
+  (is (= ["INSERT INTO users (email, manager_id) VALUES (?, ?)" "a@x.io" 1]
+         (q/format (q/insert-into users {:email "a@x.io" :managerId 1}))))
+  (let [t (s/table {:name "quoty" :columns [{:name "id" :type :integer :db-type "int4"}
+                                            {:name "addr1" :type :text :db-type "text" :nullable? true}
+                                            {:name "sha256_hash" :type :text :db-type "text" :nullable? true}]})]
+    (is (= ["INSERT INTO quoty (id, addr1, sha256_hash) VALUES (?, ?, ?)" 2 "a" "h"]
+           (q/format (q/insert-into t {:id 2 :addr-1 "a" :sha-256-hash "h"})))
+        "a row read with :unqualified-kebab keys can be written back")))
+
+(deftest schema-qualified-tables-get-their-own-keys
+  (let [pub   (s/table {:name "users" :columns [{:name "id" :type :integer :db-type "int4"}]})
+        audit (s/table {:name "users" :schema "audit" :columns [{:name "id" :type :integer :db-type "int4"}]})]
+    (is (= [:users/id] (mapv first (drop 2 (clooq.malli/row-form pub)))))
+    (is (= [:audit.users/id] (mapv first (drop 2 (clooq.malli/row-form audit)))))
+    (is (= [:audit.users/id] (mapv :key (clooq.malli/result-columns (q/select [(s/col audit "id")] (q/from audit))))))))
+
+(deftest columns-next-to-json-columns-are-not-json-data
+  (testing "a column assigned to a json column is an expression, not its own definition as JSON"
+    (is (= ["UPDATE docs SET data = docs.data"] (q/format (q/update docs (q/set {d-data d-data}))))))
+  (testing "compared with another json column"
+    (is (= ["SELECT docs.id FROM docs WHERE docs.data = docs.data"]
+           (q/format {:select [d-id] :from [docs] :where [:= d-data d-data]}))))
+  (testing "data still is data"
+    (is (= ["UPDATE docs SET data = CAST(? AS jsonb)" "{\"a\":1}"] (q/format (q/update docs (q/set {d-data {:a 1}})))))))
+
+(deftest money-is-only-compatible-with-literals
+  (let [t (s/table {:name "m" :columns [{:name "price" :type :money :db-type "money" :nullable? true}
+                                        {:name "n" :type :integer :db-type "int4" :nullable? true}
+                                        {:name "txt" :type :text :db-type "text" :nullable? true}]})
+        price (s/col t "price") n (s/col t "n") txt (s/col t "txt")]
+    (is (some? (q/> price 5)))
+    (is (some? (q/= price "$5.00")))
+    (is (some? (q/between price 1 "10")))
+    (is (some? (q/in price [1 "2" 3.5M])))
+    (throws-kind? :type-mismatch (q/set {n price}))
+    (is (map? (q/set {price n})) "PostgreSQL assigns an integer or numeric expression to money")
+    (is (map? (q/set {price [:coalesce n 0]})))
+    (throws-kind? :type-mismatch
+                  (q/set {price (s/col (s/table {:name "m" :columns [{:name "sm" :type :smallint :db-type "int2"}]}) "sm")}))
+    (is (map? (q/set {(s/col (s/table {:name "m" :columns [{:name "d" :type :decimal :db-type "numeric"}]}) "d") price}))
+        "money is assigned to numeric")
+    (throws-kind? :type-mismatch (q/set {price txt}))
+    (throws-kind? :type-mismatch (q/set {price (s/col (s/table {:name "m" :columns [{:name "f" :type :double :db-type "float8"}]}) "f")}))
+    (throws-kind? :type-mismatch (q/= price n))
+    (throws-kind? :type-mismatch (q/= price txt))
+    (throws-kind? :type-mismatch (q/= price [:count :*]))))
+
+(deftest named-parameters-in-format
+  (is (= ["SELECT users.id FROM users WHERE users.id = ?" 1]
+         (q/format (q/select [u-id] (q/from users) (q/where (q/= u-id (q/param :id)))) {:params {:id 1}}))
+      "a parameter next to a column")
+  (is (= ["SELECT tickets.id FROM tickets WHERE (tickets.mood = CAST(? AS mood)) AND (tickets.code = ?)" "sad" "x"]
+         (q/format (q/select [t-id] (q/from tickets)
+                             (q/where (q/= t-mood (q/param :m)) (q/= t-code (q/param :c))))
+                   {:params {:m "sad" :c "x"}}))
+      "casts and encoding apply, as for prepared queries")
+  (is (= ["UPDATE docs SET moods = CAST(? AS mood[]) WHERE docs.id = ?" "{\"sad\"}" 1]
+         (q/format (q/update docs (q/set {d-moods (q/param :m)}) (q/where (q/= d-id (q/param :id))))
+                   {:params {:m ["sad"] :id 1}}))
+      "an array parameter is encoded for its column")
+  (throws-kind? :missing-param (q/format (q/select [u-id] (q/from users) (q/where (q/= u-id (q/param :id)))) {:params {}}))
+  (throws-kind? :missing-param (q/format (q/select [u-id] (q/from users) (q/where (q/= u-id (q/param :id))))))
+  (is (= ["SELECT users.id FROM users WHERE LOWER(users.email) = ?" "a"]
+         (q/format {:select [u-id] :from [users] :where [:= [:lower u-email] [:param :e]]} {:params {:e "a"}}))
+      "a parameter that meets no column keeps working"))
+
+(deftest keys-for-the-same-column-are-reported
+  (throws-kind? :duplicate-column (q/insert-into users {:email "a@x.io" :manager-id 1 :manager_id 2}))
+  (throws-kind? :duplicate-column (q/update users (q/set {u-age 1 :age 2})))
+  (is (= [:duplicate-column]
+         (map :clooq/error (q/validate {:insert-into users :values [{:email "a" :managerId 1 :manager-id 2}]})))))
+
+(deftest maps-in-lists-and-ranges-next-to-json-columns-are-data
+  (is (= [] (q/validate {:select [d-id] :from [docs] :where [:in d-data [{:set "x"} {:select 1}]]})))
+  (is (= [] (q/validate {:select [d-id] :from [docs] :where [:not-in d-data [{:from "x"}]]})))
+  (is (= [] (q/validate {:select [d-id] :from [docs] :where [:between d-data {:select "a"} [1 2]]})))
+  (is (= ["SELECT docs.id FROM docs WHERE docs.data IN (CAST(? AS jsonb), CAST(? AS jsonb))" "{\"set\":\"x\"}" "{\"a\":1}"]
+         (q/format {:select [d-id] :from [docs] :where [:in d-data [{:set "x"} {:a 1}]]}))))
+
+(deftest relations-need-a-plain-select
+  (let [with-orders (q/with orders)]
+    (is (= [:with-needs-select] (map :clooq/error (q/validate (merge {:from [users]} with-orders)))))
+    (is (= [:distinct-with-relations]
+           (map :clooq/error (q/validate (merge {:select-distinct-on [[u-id] u-email] :from [users]} with-orders)))))
+    (is (= [] (q/validate (merge {:select [u-id] :from [users]} with-orders))))))
+
+(deftest type-names-of-arrays-and-money
+  (is (= "varbit[]" (q/array-cast-type {:db-type "_bit" :element-type :bitstring})))
+  (is (= "\"public\".\"x\"[]" (q/array-cast-type {:db-type "\"public\".\"x\"[]" :element-type :enum}))
+      "an array type named by its element")
+  (is (= "\"public\".\"\"\"a\"\".\"\"b\"\"\"" (q/type-sql "\"public\".\"\"\"a\"\".\"\"b\"\"\"" false)
+         ) "a quoted public name stays one name")
+  (let [t (s/table {:name "m" :columns [{:name "price" :type :money :db-type "money"}
+                                        {:name "j" :type :jsonb :db-type "JSON"}]})]
+    (is (= ["UPDATE m SET price = CAST(? AS money)" 12.34M]
+           (q/format (q/update t (q/set {(s/col t "price") 12.34M})))))
+    (is (= ["UPDATE m SET price = CAST(? AS money)" "12.34"]
+           (q/format (q/update t (q/set {(s/col t "price") "12.34"})))))
+    (is (= ["UPDATE m SET j = CAST(? AS jsonb)" "{\"a\":1}"]
+           (q/format (q/update t (q/set {(s/col t "j") {:a 1}}))))
+        "json is cast by its type, not by the driver's spelling of the name")))
+
+(deftest decimals-in-array-text-have-no-exponent
+  (is (= "{\"1000\",\"0.00001\"}" (q/pg-array-literal [1E+3M 1E-5M]))))

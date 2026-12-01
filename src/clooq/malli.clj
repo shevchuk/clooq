@@ -18,6 +18,8 @@
     numeric(p,s)     -> [:clooq/decimal {:precision p :scale s}]
     real/double      -> :double
     varchar(n)/char  -> [:string {:max n}];  text -> :string
+    bit(n), varbit   -> :clooq/bitstring (a string of 0s and 1s)
+    money            -> :string as read; a string or a number when written
     boolean, uuid    -> :boolean, :uuid
     date / time      -> :time/local-date, :time/local-time, :time/offset-time
     timestamp        -> :time/local-date-time;  timestamptz -> :time/instant
@@ -42,8 +44,7 @@
             [clooq.relations :as rel]
             [clooq.schema :as s])
   (:import (java.math BigDecimal RoundingMode)
-           (java.time Instant OffsetDateTime ZoneOffset)
-           (java.util.concurrent ConcurrentHashMap)))
+           (java.time Instant OffsetDateTime ZoneOffset)))
 
 ;; ---------------------------------------------------------------------------
 ;; :clooq/decimal
@@ -83,31 +84,58 @@
                                       (Math/pow 10 (- (or scale 0))))))
       scale (assoc :multipleOf (Math/pow 10 (- scale))))))
 
+(def bitstring-schema
+  "A PostgreSQL bit string as text: only 0s and 1s."
+  (m/-simple-schema
+   {:type :clooq/bitstring
+    :compile (fn [_ _ _]
+               {:pred (fn [x] (and (string? x) (boolean (re-matches #"[01]*" x))))
+                :type-properties {:error/message "should be a string of 0s and 1s"}})}))
+
+(defmethod json-schema/accept :clooq/bitstring [_ _ _ _]
+  {:type "string" :pattern "^[01]*$"})
+
 (def registry
   "Registry clooq schemas are created with: malli defaults + java.time
-  schemas + :clooq/decimal."
+  schemas + :clooq/decimal and :clooq/bitstring."
   (mr/composite-registry
    (m/default-schemas)
    (met/schemas)
-   {:clooq/decimal decimal-schema}))
+   {:clooq/decimal decimal-schema
+    :clooq/bitstring bitstring-schema}))
 
 ;; ---------------------------------------------------------------------------
 ;; Caches: compile once, run many
 
-(def ^:private cache-limit 2048)
+(defn lru-cache
+  "A thread-safe map keeping the `capacity` most recently used entries."
+  ^java.util.Map [capacity]
+  (java.util.Collections/synchronizedMap
+   (proxy [java.util.LinkedHashMap] [16 (float 0.75) true]
+     (removeEldestEntry [_] (> (.size ^java.util.Map this) capacity)))))
 
-(defn cached
-  "Memoize (f) under `k` in `cache` (a ConcurrentHashMap), dropping all
-  entries when it grows past a limit (queries built at runtime can be
-  unbounded)."
-  [^ConcurrentHashMap cache k f]
+(defn ^:no-doc cached
+  "Memoize (f) under `k` in `cache` (see `lru-cache`). Internal."
+  [^java.util.Map cache k f]
   (or (.get cache k)
       (let [v (f)]
-        (when (> (.size cache) cache-limit) (.clear cache))
         (.putIfAbsent cache k v)
         v)))
 
-(defonce ^:private schema-cache (ConcurrentHashMap.))
+(defonce ^:private schema-cache (lru-cache 4096))
+
+(defn clear-caches!
+  "Forget the compiled column and row schemas (clooq.core/clear-caches!
+  also clears prepared queries)."
+  []
+  (.clear ^java.util.Map schema-cache))
+
+(defn- cache-id
+  "A column as a cache key: the whole definition (records compare by value),
+  so two tables with the same names but different columns don't share a
+  validator. The alias doesn't change the values a column accepts."
+  [col]
+  (assoc col :table-alias nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Column -> schema
@@ -119,9 +147,14 @@
 
 (def json-props {:clooq/json true})
 
+(defn- code-points ^long [^String s] (.codePointCount s 0 (count s)))
+
 (defn- base-type-form
-  "Malli form for a value of normalized `type` (no nullability)."
-  [type {:keys [size precision scale enum-values]}]
+  "Malli form for a value of normalized `type` (no nullability). With
+  ::db? (the forms clooq checks values with before they reach the database)
+  string lengths count characters as PostgreSQL does (code points, so an
+  emoji is one); API forms keep :max."
+  [type {:keys [size precision scale enum-values]} & [db?]]
   (case type
     (:tinyint :smallint :integer) (let [[lo hi] (int-ranges type)] [:int {:min lo :max hi}])
     :bigint      :int
@@ -129,7 +162,14 @@
                    [:clooq/decimal {:precision precision :scale (or scale 0)}]
                    :clooq/decimal)
     (:real :double) :double
-    (:varchar :char) (if size [:string {:max size}] :string)
+    (:varchar :char) (cond
+                       (not size) :string
+                       db? [:and :string [:fn {:error/message (str "should be at most " size " characters")}
+                                         #(<= (code-points %) size)]]
+                       :else [:string {:max size}])
+    :bitstring   :clooq/bitstring
+    ;; read as the server's text (locale dependent); written as that text or a number
+    :money       [:or :string :clooq/decimal]
     (:text :clob) :string
     :boolean     :boolean
     :uuid        :uuid
@@ -167,6 +207,13 @@
 
 (defn json-column? [col] (contains? #{:json :jsonb} (:type col)))
 
+(defn json-form?
+  "Does malli form `form` (possibly [:maybe ...]) parse json text itself?"
+  [form]
+  (and (vector? form)
+       (or (and (map? (second form)) (boolean (:clooq/json (second form))))
+           (and (= :maybe (first form)) (json-form? (second form))))))
+
 (defn column-form
   "Malli form (data) for `col`. Options: :nullable? (default: the column's),
   :overrides {column schema} (an override for a json column keeps the json
@@ -178,9 +225,13 @@
                      (and override (json-column? col)) (with-props override json-props)
                      override override
                      (= :array (:type col))
-                     ;; PostgreSQL array elements can always be NULL
-                     [:vector [:maybe (base-type-form (:element-type col) col)]]
-                     :else (base-type-form (:type col) col))
+                     ;; PostgreSQL array elements can always be NULL; arrays
+                     ;; can have several dimensions (int[][] is int4[])
+                     (let [el (base-type-form (:element-type col) col (::db? opts))]
+                       (if (::db? opts)
+                         [:vector [:maybe [:or el [:vector [:maybe [:or el [:vector [:maybe el]]]]]]]]
+                         [:vector [:maybe el]]))
+                     :else (base-type-form (:type col) col (::db? opts)))
          nullable? (if (contains? opts :nullable?) (:nullable? opts) (:nullable? col))]
      (if nullable? [:maybe base] base))))
 
@@ -211,7 +262,7 @@
     :else x))
 
 (defn- encode-json [x]
-  (if (or (map? x) (sequential? x) (string? x) (number? x) (boolean? x))
+  (if (or (map? x) (sequential? x) (set? x) (string? x) (number? x) (boolean? x))
     (json/write-json x)
     x))
 
@@ -240,22 +291,68 @@
     :default-decoder (json-compiler decode-json)
     :default-encoder (json-compiler encode-json)}))
 
+;; Values PostgreSQL accepts for a column, though they aren't the type the
+;; column's schema names: converted before a value is checked or bound.
+
+(def ^:private integer-types #{:tinyint :smallint :integer :bigint})
+
+(defn- normalize-scalar [type v]
+  (cond
+    (nil? v) v
+    (integer-types type)
+    (if (or (instance? clojure.lang.BigInt v) (instance? java.math.BigInteger v))
+      (let [b (biginteger v)]
+        (if (<= -63 (.bitLength b) 63) (.longValue b) v))
+      v)
+    (#{:real :double} type)
+    (cond (instance? Float v) (Double/parseDouble (str v))
+          ;; a number too big for a double would silently become Infinity: leave it, so it is rejected
+          (and (number? v) (not (ratio? v)))
+          (let [d (double v)]
+            (if (and (Double/isInfinite d) (not (double? v))) v d))
+          :else v)
+    ;; any finite number as numeric: PostgreSQL has no float8 -> money cast
+    (= :money type)
+    (if (and (number? v) (not (ratio? v))
+             (not (and (or (double? v) (float? v)) (or (Double/isNaN (double v)) (Double/isInfinite (double v))))))
+      (bigdec v)
+      v)
+    (= :timestamptz type)
+    (cond (instance? OffsetDateTime v) (.toInstant ^OffsetDateTime v)
+          (instance? java.time.ZonedDateTime v) (.toInstant ^java.time.ZonedDateTime v)
+          (and (instance? java.util.Date v) (not (instance? java.sql.Date v))) (.toInstant ^java.util.Date v)
+          :else v)
+    :else v))
+
+(defn normalizer
+  "fn converting a value for `col` to the type its schema names, where
+  PostgreSQL would accept it as is: BigInt -> long, any number -> double for
+  float columns, OffsetDateTime/ZonedDateTime/Date -> Instant for timestamptz;
+  element-wise for arrays."
+  [col]
+  (if (= :array (:type col))
+    (let [el (:element-type col)]
+      (fn norm [v] (if (sequential? v)
+                     (mapv #(if (sequential? %) (norm %) (normalize-scalar el %)) v)
+                     v)))
+    (partial normalize-scalar (:type col))))
+
 (defn column-encoder
   "Compiled fn turning an application value for `col` into what JDBC
   should bind (cached per column)."
   [col]
-  (cached schema-cache [:encoder (column-id col) (:nullable? col)]
-          #(m/encoder (column col) db-transformer)))
+  (cached schema-cache [:encoder (cache-id col)]
+          #(comp (m/encoder (column col {::db? true}) db-transformer) (normalizer col))))
 
 (defn column-validator
   "Compiled validator of the values `col` accepts (cached per column)."
   [col]
-  (cached schema-cache [:validator (column-id col) (:nullable? col)]
-          #(m/validator (column col))))
+  (cached schema-cache [:validator (cache-id col)]
+          #(comp (m/validator (column col {::db? true})) (normalizer col))))
 
 (defn column-explainer [col]
-  (cached schema-cache [:explainer (column-id col) (:nullable? col)]
-          #(m/explainer (column col))))
+  (cached schema-cache [:explainer (cache-id col)]
+          #(comp (m/explainer (column col {::db? true})) (normalizer col))))
 
 ;; ---------------------------------------------------------------------------
 ;; Table -> map schemas
@@ -301,10 +398,12 @@
 (defn insert-form
   "Map form for an INSERT payload. Required: NOT NULL columns without a
   default that aren't generated; everything else optional. Explicit nil is
-  allowed only for nullable columns."
+  allowed only for nullable columns. Generated columns (GENERATED ALWAYS AS)
+  can't be written and are left out."
   ([table] (insert-form table nil))
   ([table opts]
-   (map-form table opts
+   (map-form (update table :column-order (fn [order] (vec (remove #(:generated? (get (:columns table) %)) order))))
+             opts
              (fn [k col]
                (if (required-on-insert? col)
                  [k (column-form col opts)]
@@ -315,7 +414,8 @@
   can't be set to nil."
   ([table] (patch-form table nil))
   ([table opts]
-   (map-form table opts (fn [k col] [k {:optional true} (column-form col opts)]))))
+   (map-form (update table :column-order (fn [order] (vec (remove #(:generated? (get (:columns table) %)) order))))
+             opts (fn [k col] [k {:optional true} (column-form col opts)]))))
 
 (defn row
   "Malli schema of a table row (see `row-form`). Options:
@@ -401,7 +501,7 @@
            {:seen (set (mapcat ref-qualifiers (as-refs (:from q)))) :optional #{}}
            (filter #(contains? q %) join-order))))
 
-(declare expr-info select-columns)
+(declare expr-info select-columns result-branch)
 
 (defn- column-info [col optional]
   (let [nullable? (or (:nullable? col) (contains? optional (s/qualifier col)))]
@@ -449,7 +549,7 @@
 (defn- subquery-info
   "A scalar subquery: its single column, nilable, named like that column."
   [q optional]
-  (let [cols (select-columns q optional)]
+  (let [cols (select-columns (result-branch q) optional)]
     (if (= 1 (count cols))
       (let [{:keys [label] :as c} (first cols)]
         (assoc (:info c) :nullable? true :column nil :label label))
@@ -467,8 +567,21 @@
     item
     :else [item nil]))
 
+(def ^:private set-ops [:union :union-all :intersect :except])
+
+(defn- result-branch
+  "The query whose columns `q` returns: for UNION/INTERSECT/EXCEPT the first
+  branch (SQL takes the column names and types from it), else `q`."
+  [q]
+  (if-let [branches (and (map? q) (some #(get q %) set-ops))]
+    (result-branch (first branches))
+    q))
+
 (defn- selection-of [q]
-  (or (:select q) (:select-distinct q) (:returning q)))
+  (or (:select q) (:select-distinct q)
+      ;; {:select-distinct-on [[on-exprs...] col1 col2 ...]}
+      (some-> (:select-distinct-on q) rest vec)
+      (:returning q)))
 
 (defn- select-columns
   "Result columns of a query at the database level, in order:
@@ -483,8 +596,8 @@
                         (expr-info e opt))
                  col  (:column info)
                  [t l] (cond
-                         (and col alias) [(:table col) (sql-label alias)]
-                         col [(:table col) (:name col)]
+                         (and col alias) [(keys/table-name col) (sql-label alias)]
+                         col [(keys/table-name col) (:name col)]
                          alias [nil (sql-label alias)]
                          (and (keyword? e) (re-find #"\." (name e)))
                          (str/split (name e) #"\." 2)
@@ -522,9 +635,11 @@
     :else {:form :any :nullable? true}))
 
 (defn returns-rows?
-  "Does `q` return rows clooq can describe (SELECT or RETURNING)?"
+  "Does `q` return rows clooq can describe (SELECT, SELECT DISTINCT ON,
+  RETURNING, or a set operation of such queries)?"
   [q]
-  (and (map? q) (some? (selection-of q))))
+  (let [q (result-branch q)]
+    (and (map? q) (some? (selection-of q)))))
 
 (defn- with-returning-scope
   "RETURNING sees the INSERT/UPDATE/DELETE target like a FROM."
@@ -550,7 +665,8 @@
    (when-not (returns-rows? q)
      (throw (ex-info "result schemas need a SELECT or RETURNING query map"
                      {:clooq/error :not-a-select})))
-   (let [k  (keys/strategy (:keys opts))
+   (let [q  (result-branch q)
+         k  (keys/strategy (:keys opts))
          ov (overrides-index (:overrides opts))]
      (mapv (fn [{:keys [table label info star?]}]
              (let [{:keys [form nullable? column]} info

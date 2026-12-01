@@ -17,6 +17,8 @@
     text/varchar  any characters except NUL, within the size limit
     time types    years 1900..2100, microsecond precision, whole-minute offsets
     json/jsonb    JSON-compatible data (maps with keyword keys, vectors, ...)
+    bit(n)        exactly n bits as a string of 0s and 1s (varbit: up to n)
+    money         decimals with 2 digits
     bytea         byte arrays
     arrays        vectors, some elements NULL
     other         nil when nullable; otherwise give an :overrides schema
@@ -52,6 +54,17 @@
 (defmethod mg/-schema-generator :clooq/decimal [schema _]
   (let [{:keys [precision scale]} (m/properties schema)]
     (decimal-gen precision scale)))
+
+(defn bitstring-gen
+  "Strings of 0s and 1s: exactly `size` for bit(n), up to it for bit varying."
+  [fixed? size]
+  (let [bit (gen/elements [\0 \1])]
+    (gen/fmap str/join (if fixed?
+                         (gen/vector bit (or size 1))
+                         (gen/vector bit 0 (or size 8))))))
+
+(defmethod mg/-schema-generator :clooq/bitstring [_ _]
+  (bitstring-gen false nil))
 
 (def ^:private min-epoch-second (.getEpochSecond (Instant/parse "1900-01-01T00:00:00Z")))
 (def ^:private max-epoch-second (.getEpochSecond (Instant/parse "2100-01-01T00:00:00Z")))
@@ -120,7 +133,7 @@
 
 (defn- type-gen
   "Generator for a non-null value of `type`, or nil if there is none."
-  [type {:keys [size precision scale enum-values]}]
+  [type {:keys [size precision scale enum-values db-type]}]
   (case type
     (:tinyint :smallint :integer :bigint)
     (let [[lo hi] (int-ranges type)] (gen/large-integer* {:min lo :max hi}))
@@ -129,6 +142,10 @@
     :double      double-gen
     :char        (if size (char-gen size) (string-gen 1))
     (:varchar :text :clob) (string-gen size)
+    ;; bit(n) takes exactly n bits; a bit(n)[] column has no length to follow
+    :bitstring   (bitstring-gen (= "bit" (str/lower-case (str db-type))) size)
+    ;; up to 12 digits and 2 decimals, as the money type stores them
+    :money       (decimal-gen 12 2)
     :boolean     gen/boolean
     :uuid        gen/uuid
     :date        local-date-gen
@@ -158,7 +175,8 @@
    (if (override? col opts)
      (mg/generator (cm/column col opts))
      (let [base (if (= :array (:type col))
-                  (when-let [el (type-gen (:element-type col) col)]
+                  (when-let [el (when-not (= :bitstring (:element-type col))
+                                  (type-gen (:element-type col) col))]
                     (gen/vector (nullable el) 0 5))
                   (type-gen (:type col) col))]
        (cond
@@ -174,6 +192,7 @@
 
 (defn- generated-columns [table opts]
   (cond->> (cm/selected-columns table opts)
+    true                             (remove :generated?)
     (not (:include-generated? opts)) (remove :auto-increment?)))
 
 (defn insert-generator
@@ -234,7 +253,10 @@
   (rows that can't be fixed are dropped). NULLs never collide."
   [table opts rows]
   (let [k     (cm/key-fn (:keys opts))
-        ukeys (mapv (fn [names] (mapv #(s/col table %) names)) (:unique-keys table))
+        ;; only unique keys made of plain columns (not lower(email) etc.)
+        ukeys (into [] (comp (filter (fn [names] (every? #(contains? (:columns table) %) names)))
+                             (map (fn [names] (mapv #(s/col table %) names))))
+                    (:unique-keys table))
         ;; what the database compares: citext ignores case
         dbval (fn [col v]
                 (if (and (string? v) (= "citext" (some-> (:db-type col) str/lower-case)))

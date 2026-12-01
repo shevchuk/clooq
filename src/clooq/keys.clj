@@ -32,15 +32,26 @@
 (def kebab-case (qualified kebab))
 (defn unqualified-kebab [_ label] (keyword (kebab label)))
 
+(def ^:private ^java.util.concurrent.ConcurrentHashMap prefixed-fns
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- prefixed* [prefix f]
+  ;; one function per (prefix, f), also under concurrent first use
+  (.computeIfAbsent prefixed-fns [prefix f]
+                    (reify java.util.function.Function
+                      (apply [_ _]
+                        (fn [table label]
+                          (if (seq table)
+                            (keyword (str prefix "." (f table)) (f label))
+                            (keyword (f label))))))))
+
 (defn prefixed
   "Qualify keys with \"<prefix>.<table>\"; `f` transforms table and column
-  names (identity by default, e.g. `kebab`)."
+  names (identity by default, e.g. `kebab`). The same arguments give the same
+  function, so strategies can be compared. Each distinct pair is kept for the
+  life of the program: pass long-lived functions, not a new closure per call."
   ([prefix] (prefixed prefix identity))
-  ([prefix f]
-   (fn [table label]
-     (if (seq table)
-       (keyword (str prefix "." (f table)) (f label))
-       (keyword (f label))))))
+  ([prefix f] (prefixed* prefix f)))
 
 (def presets
   {:default default
@@ -63,10 +74,27 @@
     :else (throw (ex-info (str "A key strategy is a preset keyword or a function, got " (pr-str x))
                           {:clooq/error :unknown-key-strategy :keys x}))))
 
+(defn table-name
+  "The table name a strategy receives for a Column or a Table: \"users\" for
+  a table in the default schema, \"audit.users\" for one in another schema,
+  so audit.users and users don't get the same keys."
+  [x]
+  (let [t (if (contains? x :column-order) (:name x) (:table x))]
+    (when t (if-let [sch (:schema x)] (str sch "." t) t))))
+
 (defn column-key
   "Key of column `col` (a clooq.schema Column) under strategy `k`."
   [k col]
-  (k (:table col) (:name col)))
+  (k (table-name col) (:name col)))
+
+(def name-variants
+  "Every key name a column name can appear as under the built-in styles:
+  as is, kebab-case (addr1 -> addr-1), camelCase, snake_case. Memoized: it is
+  looked up for every key of every written row."
+  (memoize
+   (fn [n]
+     (let [n (str n)]
+       (hash-set n (kebab n) (csk/->camelCase n) (csk/->snake_case n) (csk/->PascalCase n))))))
 
 (defn normalize-name
   "Loose name for matching a map key back to a column: lower case, `-` = `_`."
