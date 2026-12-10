@@ -126,6 +126,14 @@
          (q/format (q/insert-into users {u-email "a@b.c"}
                                   (q/on-conflict u-email) (q/do-nothing))))))
 
+(deftest values-clause
+  (is (= {:values [[1 2] [3 4]]} (q/values [1 2] [3 4])))
+  (testing "merges with q/query into an INSERT"
+    (is (= ["INSERT INTO users (email) VALUES (?)" "a@b.c"]
+           (q/format (q/query {:insert-into users} (q/values {:email "a@b.c"}))))))
+  (testing "several values fragments are concatenated"
+    (is (= {:values [[1] [2]]} (q/query (q/values [1]) (q/values [2]))))))
+
 (deftest upsert-expressions-stay-qualified
   (testing "only the SET targets and the conflict columns are bare; expressions keep their table"
     (is (= [(str "INSERT INTO users (email, age) VALUES (?, ?) ON CONFLICT (email) "

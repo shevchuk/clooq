@@ -18,7 +18,7 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 > problem clooq solves, how it works, and what it deliberately is not (in short: the database
 > schema becomes part of your Clojure code).
 >
-> **Version 0.0.1**: early; the API may still change. On Clojars as
+> **Version 0.0.2**: early; the API may still change. On Clojars as
 > [`net.clojars.shevchuk/clooq`](https://clojars.org/net.clojars.shevchuk/clooq).
 >
 > **Database support:** PostgreSQL only, for now. See [Database support](#database-support).
@@ -281,7 +281,7 @@ clooq is on [Clojars](https://clojars.org/net.clojars.shevchuk/clooq). In your p
 `deps.edn`:
 
 ```clojure
-{:deps {net.clojars.shevchuk/clooq {:mvn/version "0.0.1"}
+{:deps {net.clojars.shevchuk/clooq {:mvn/version "0.0.2"}
         org.postgresql/postgresql   {:mvn/version "42.7.7"}}}  ; the JDBC driver
 ```
 
@@ -1547,6 +1547,20 @@ SELECT u.email, spenders.spent FROM users u JOIN spenders ON spenders.user_id = 
           (q/join :spenders [:= :spenders.user_id users/id]))
 ```
 
+**WITH ... VALUES (rows as a CTE)**
+
+`q/values` is the VALUES clause fragment, for a CTE body or a hand-written INSERT
+(`q/insert-into` takes the rows directly).
+
+```sql
+WITH pairs AS (VALUES (1, 'a'), (2, 'b')) SELECT * FROM pairs
+```
+
+```clojure
+(q/query {:with [[:pairs (q/values [1 "a"] [2 "b"])]]}
+         (q/select [:*]) (q/from :pairs))
+```
+
 ### Set operations
 
 Not in the DSL: write them as HoneySQL data, with clooq queries inside. `q/execute!` accepts them.
@@ -1753,6 +1767,19 @@ ON CONFLICT (email) DO UPDATE SET age = EXCLUDED.age
 
 ```clojure
 (q/insert-into users/table {users/email "ann@x.io" users/name "Ann" users/age 31}
+               (q/on-conflict users/email) (q/do-update-set users/age))
+```
+
+**Several rows with ON CONFLICT: every row is upserted**
+
+```sql
+INSERT INTO users (email, age) VALUES ('a@b.c', 1), ('d@e.f', 2)
+ON CONFLICT (email) DO UPDATE SET age = EXCLUDED.age
+```
+
+```clojure
+(q/insert-into users/table [{users/email "a@b.c" users/age 1}
+                            {users/email "d@e.f" users/age 2}]
                (q/on-conflict users/email) (q/do-update-set users/age))
 ```
 
@@ -2689,7 +2716,7 @@ clojure -M:test        # unit tests, H2 end-to-end tests, PostgreSQL tests
 clojure -M:test:perf   # performance tests
 clj-kondo --lint src test perf
 plantuml -tsvg docs/architecture.puml   # re-render the diagram
-clojure -T:build jar   # target/clooq-0.0.1.jar (the version lives in build.clj)
+clojure -T:build jar   # target/clooq-0.0.2.jar (the version lives in build.clj)
 pg-down
 ```
 
@@ -2706,7 +2733,7 @@ checks: `clojure -T:build deploy` refuses to run unless the working tree is clea
 
 1. Set `version` in `build.clj`. Run the tests, with `CLOOQ_PG_URL` set so the PostgreSQL
    tests run too (see [Development](#development)).
-2. Commit, then tag that commit: `git tag -a v0.0.1 -m v0.0.1`. The pom's SCM entry points at
+2. Commit, then tag that commit: `git tag -a v0.0.2 -m v0.0.2`. The pom's SCM entry points at
    this tag. Push the commit and the tag.
 3. Create a deploy token at clojars.org (Dashboard, Deploy Tokens). A token scoped to the group
    `net.clojars.shevchuk` works for a first release, when the artifact doesn't exist yet. Clojars

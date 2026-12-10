@@ -1416,6 +1416,12 @@
 
 ;; DML
 
+(defn values
+  "VALUES clause fragment: (values [1 \"a\"] [2 \"b\"]) -> {:values [[1 \"a\"] [2 \"b\"]]}.
+  For a CTE body or a hand-written INSERT; `insert-into` takes the rows directly."
+  [& rows]
+  {:values (vec rows)})
+
 (defn insert-into
   "INSERT INTO `table` the given row map (or seq of row maps). Keys may be
   columns of `table` or keywords in any key style. Validated eagerly."

@@ -19,7 +19,7 @@
 
 ;; net.clojars.<user> is a group Clojars verifies automatically for every account.
 (def lib 'net.clojars.shevchuk/clooq)
-(def version "0.0.1")
+(def version "0.0.2")
 
 (def repo-url "https://github.com/shevchuk/clooq")
 
