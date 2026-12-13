@@ -6,6 +6,7 @@ were checked by comparing the tables afterwards). They use the
 [example database](../tutorial/index.md#the-example-database) and the aliases from the [tutorial](../tutorial/index.md#tutorial-your-first-queries).
 
 How to read them:
+
 - `q/execute!` runs any of these queries. `q/format` shows the SQL and parameters instead.
 - Table-qualified column names are rendered for you (`users.email`).
 - Values become parameters (`?`), and are encoded by the column type.

@@ -37,6 +37,7 @@ prepared and cached by their shape: values next to a column (comparisons, `LIKE`
 `SET`, `VALUES`, `DO UPDATE SET`) and `LIMIT`/`OFFSET` become parameters, so a new value reuses the
 cached query. A value that meets no column (`[:= [:lower users/email] "x"]`) stays part of the
 cached shape: for such queries with many different values, use `q/prepare` and `q/param`. Options:
+
 - `:params`: values for the named parameters.
 - `:keys`: the key strategy. Queries are cached per strategy: define a function once with `def`
   (a new `fn` at every call never hits the cache; `clooq.keys/prefixed` with the same arguments

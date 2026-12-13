@@ -21,6 +21,7 @@ query, so they never reach the database. See also [the tutorial](../tutorial/rel
 
 clooq's functions build HoneySQL maps, so anything HoneySQL can render works, and you can
 mix both. Know what is checked:
+
 - **Checked:** the clooq vars you use, wherever they appear (even inside a plain
   vector): that the column exists, and that its table is in `FROM`/`JOIN`. Also comparisons
   (`q/=`, or a hand-written `[:= users/id "42"]`), assignment values (`q/set`, inserts):

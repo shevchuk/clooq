@@ -27,7 +27,8 @@ they win.
    - it encodes literals and parameters for JDBC;
    - it decodes what comes back, via `db-transformer`.
 
-   Nothing is extended globally.
+    Nothing is extended globally.
+
 8. **Compile once, run many.** Prepared queries, validators, decoders, encoders
    and row readers are built once and reused. A clooq query should cost about
    what the hand-written next.jdbc call costs (see [Performance](performance.md#performance)).

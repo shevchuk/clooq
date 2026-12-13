@@ -9,6 +9,7 @@ jOOQ-style, schema-aware SQL for Clojure, built on
 
 clooq doesn't replace HoneySQL. It adds the part jOOQ is known for: **your database
 schema becomes code and data**. One snapshot of the schema drives four things:
+
 - generated table namespaces;
 - checks on queries before they reach the database;
 - encoding values on the way in and decoding them on the way out;
@@ -45,6 +46,7 @@ schema becomes code and data**. One snapshot of the schema drives four things:
 ```
 
 Read it from the top:
+
 - **`users/email`, `users/table`, `orders/total` are ordinary vars.** clooq generates one
   namespace per table from your database. If a column is renamed or dropped, regenerating
   removes its var, and every use of it becomes an "unresolved var" error in the editor and

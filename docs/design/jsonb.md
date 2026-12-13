@@ -530,6 +530,7 @@ The gap described in "What exists today" is confirmed *(REPL)*:
    for that, not an instance of it.
 
    The traps that do apply to `j/set` as specified:
+
    - `jsonb_set` is strict: a SQL `NULL` new value returns `NULL`, so setting
      a path to `nil` would null the whole document (or fail on a NOT NULL
      column);
@@ -597,6 +598,7 @@ The gap described in "What exists today" is confirmed *(REPL)*:
    and makes the diff noisy.
 
    The scan itself is worth keeping for two other jobs:
+
    - bootstrap: shapes → a draft Malli schema to start L2 from;
    - conformance: report existing documents that violate an L2 schema.
 

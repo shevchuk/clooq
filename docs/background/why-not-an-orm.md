@@ -40,6 +40,7 @@ Reading it back shows plain rows, with no hidden loading:
 ## What it shares with ORMs
 
 Two things come close to what ORMs do, so be clear about them:
+
 - **Mapping values.** clooq converts values between SQL and Clojure types by column type
   (`timestamptz` ↔ `Instant`, `jsonb` ↔ Clojure data, enums, arrays). That is the *mapping*
   half of "object-relational mapping", without objects. See

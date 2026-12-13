@@ -23,6 +23,7 @@ differ in nearly every design decision:
 | Maturity | Years of production use; unmaintained | New, no users yet |
 
 Why Korma faded, and what clooq does about each reason:
+
 1. **Its own SQL engine fell behind** on window functions, CTEs, upserts and
    dialects. clooq has no SQL engine of its own; that's HoneySQL's job.
 2. **An ORM-style layer between you and SQL.** clooq keeps SQL visible and adds
@@ -34,6 +35,7 @@ Why Korma faded, and what clooq does about each reason:
    clooq uses functions over data and has no global configuration (only internal caches).
 
 What Korma still does better:
+
 - **Faster to start:** `(defentity users)` and you're running. A clooq snapshot
   (`s/load-snapshot`) gets close, without code generation.
 - **More databases**, and a connection pool included.

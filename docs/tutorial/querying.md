@@ -25,6 +25,7 @@ SELECT email, age FROM users ORDER BY id
 ```
 
 Three things to notice:
+
 - The columns are the generated vars. A typo like `users/emial` doesn't compile.
 - Rows are maps with **table-qualified keys** (`:users/email`), so columns of different
   tables can't clash in a join. [Keys](../guides/keys.md#keys) shows the other styles.

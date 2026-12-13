@@ -6,17 +6,20 @@ is **when you find out that your code and your database disagree** (see
 schema-driven boundary come on top of that.
 
 **Good fit:**
+
 - Large or shared schemas (100+ tables, migrations written by other people or services) where schema drift is a recurring problem.
 - Database refactorings. Renaming a column becomes a linter-guided job, not grep and hope.
 - CRUD APIs that want request validation, OpenAPI docs and test data from the same schema as the database.
 - Teams coming from jOOQ who miss this workflow.
 
 **Poor fit:**
+
 - Databases other than PostgreSQL (see [Database support](#database-support)).
 - Small apps with a dozen tables and good integration tests. Those tests already hit the DB, so clooq's errors would arrive only slightly earlier.
 - Teams that prefer SQL in `.sql` files (HugSQL style).
 
 **Honest limitations:**
+
 - Type checks run when a query is *constructed*. That's before execution, but it's still runtime, not compile time. Only the unresolved-var check is truly static.
 - In a hand-written HoneySQL map, HoneySQL's own rules apply. `{:select [(q/count)]}` means `count AS *`; use `[[(q/count)]]` or `q/as`. The `q/select` DSL handles this for you.
 

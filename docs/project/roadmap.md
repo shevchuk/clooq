@@ -1,6 +1,7 @@
 # Status / roadmap
 
 Done:
+
 - introspection, snapshot and codegen
 - SELECT / JOIN / WHERE / GROUP BY / HAVING / ORDER BY / LIMIT
 - INSERT / UPDATE / DELETE / ON CONFLICT / RETURNING
@@ -14,6 +15,7 @@ Done:
 - performance tests
 
 Next:
+
 - [ ] FK-aware test data graphs
 - [ ] Many-to-many shortcut for `q/with` (through a join table in one step)
 - [ ] Per-parent limits in `q/with` (top N related rows per parent, via a window function)

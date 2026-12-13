@@ -17,6 +17,7 @@ prints a report. One run on a laptop:
 | Validate a result row: schema built each time / compiled and cached | 23.6 µs / 0.22 µs |
 
 The tests assert ratios, not times:
+
 - prepared clooq stays under 2× a hand-written next.jdbc call;
 - reading and decoding stay under 3× next.jdbc;
 - binding is more than 20× cheaper than rendering;

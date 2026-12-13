@@ -186,6 +186,7 @@ decoded by the column type (see [The database boundary](guides/database-boundary
 | `uuid`, integers, text | unchanged | unchanged |
 
 What to do about it:
+
 - **Delete the hand-written conversions** that this replaces: `PGobject` construction and
   reading, `[:lift ...]` for json, helpers like `pg-json->map`, casts for enums and
   arrays, and the `PGobject` imports. In a project that wrote these by hand, that can touch
@@ -242,6 +243,7 @@ These are the cases where the converted query runs, but not exactly as before:
 ## Step 6: Lock it in
 
 When the last query is converted:
+
 - delete the old helper, and the requires it needed (`honey.sql`, `PGobject`, any
   `next.jdbc.date-time` setup you only had for these conversions);
 - add the [drift check](schema/drift-check.md#how-the-check-works) to CI, against a database built from your

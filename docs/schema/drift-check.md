@@ -29,6 +29,7 @@ clooq: generated code does NOT match the database (regenerate it with clooq.code
 ```
 
 It compares:
+
 - **Tables:** present, missing or gone.
 - **Columns:** name, type, size/precision, nullability, whether there is a default, enum labels,
   array element type.
@@ -57,6 +58,7 @@ from the snapshot (`clojure -X:clooq/regen`) doesn't. The `:clooq/...` aliases a
 from [Getting started](../getting-started.md#getting-started).
 
 **Not covered:**
+
 - Queries written with plain keywords (`:users.email`) and SQL inside `q/raw`.
 - Check constraints, triggers, view definitions and permissions.
 - Changes in meaning when the type stays the same (e.g. a column that now holds

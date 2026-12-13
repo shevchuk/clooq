@@ -4,6 +4,7 @@ Relations come from the foreign keys clooq already knows; nothing is declared.
 `q/with` fetches the rows related to every result row with **one extra query per
 relation** (`WHERE fk IN (…)`, in chunks of 1000), never one per row, and attaches
 them:
+
 - **has-many** (the other table has a FK to this one): a vector of rows;
 - **belongs-to** (this table has a FK to the other one): a row or `nil`.
 
@@ -34,6 +35,7 @@ them:
 ```
 
 Things to know:
+
 - **Link columns.** The columns the relation links on (`users.id`,
   `orders.user_id`) are selected again under private aliases, read through those
   (never through the columns' own keys, which can collide), and removed afterwards,

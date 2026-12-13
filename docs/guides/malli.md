@@ -177,6 +177,7 @@ DB instead of reverse-engineering one.
 ```
 
 Options for `row` / `insert` / `patch` / `column` / `result`:
+
 - `:keys`: a key strategy from `clooq.keys`: `:default` (`:users/email`),
   `:unqualified`, `:kebab`, `:unqualified-kebab`, `(keys/prefixed "myapp")` or
   `(fn [table label] key)`. Rows read by `execute!` use the same option, so the two
@@ -224,6 +225,7 @@ integer digits`), and JSON Schema output gets `minimum`/`maximum`/`multipleOf`.
 ### How the boundary works
 
 Reading happens in two steps:
+
 1. **`clooq.jdbc` reads each value without loss.** It picks one reader per column
    from the column's SQL type, once per result set. Time types are read as
    java.time (pgjdbc's `java.sql.Time` would drop microseconds and offsets), arrays

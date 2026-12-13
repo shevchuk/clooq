@@ -9,6 +9,7 @@ clojure -X:clooq/regen :ns-prefix myapp.db
 ```
 
 Options:
+
 - `:schemas`: which schemas to read.
 - `:include` / `:exclude`: table-name regexes.
 - `:snapshot`: the path (default `resources/clooq/schema.edn`).
