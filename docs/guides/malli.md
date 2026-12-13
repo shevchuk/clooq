@@ -1,4 +1,18 @@
-# clooq.malli
+# Malli
+
+
+```clojure
+(require '[clooq.malli :as cm])
+
+(cm/insert users/table {:keys :unqualified})  ; API payload: required = NOT NULL without default
+(cm/patch users/table)                        ; UPDATE payload
+(cm/result recent-spenders)                   ; what the query returns, outer-join NULLs included
+(cm/registry-for tables {:prefix "myapp.db"}) ; :myapp.db.users/row, /insert, /patch, /email, ...
+```
+
+Test data that PostgreSQL accepts, with unique keys respected:
+`(clooq.malli.generator/sample-rows users/table 100)`. It needs test.check.
+
 
 > Status: **implemented** (see [Status](#status)). Use cases 1–5 below work today.
 

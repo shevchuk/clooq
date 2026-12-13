@@ -1,0 +1,83 @@
+site_name: clooq
+site_description: jOOQ-style, schema-aware SQL for Clojure
+site_url: https://shevchuk.github.io/clooq/
+repo_url: https://github.com/shevchuk/clooq
+repo_name: shevchuk/clooq
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+
+nav:
+  - Home: index.md
+  - Background:
+      - The idea behind clooq: background/idea.md
+      - Why not just HoneySQL?: background/why-not-honeysql.md
+      - Why clooq is not an ORM: background/why-not-an-orm.md
+      - Should you use it?: background/should-you-use-it.md
+  - Getting started: getting-started.md
+  - Tutorial:
+      - Overview: tutorial/index.md
+      - Querying: tutorial/querying.md
+      - Writing data: tutorial/writing-data.md
+      - Related rows and errors: tutorial/related-rows-and-errors.md
+  - Cookbook:
+      - Overview: cookbook/index.md
+      - Selecting and filtering: cookbook/select.md
+      - Expressions and aggregates: cookbook/expressions.md
+      - Joins: cookbook/joins.md
+      - Subqueries, set ops, window functions: cookbook/advanced-select.md
+      - Parameters: cookbook/parameters.md
+      - INSERT, UPDATE, DELETE: cookbook/dml.md
+      - Limits: cookbook/limits.md
+  - Migrating from HoneySQL: migrating-from-honeysql.md
+  - Guides:
+      - How queries run: guides/how-queries-run.md
+      - Related rows (q/with): guides/related-rows.md
+      - Keys: guides/keys.md
+      - The database boundary: guides/database-boundary.md
+      - Malli: guides/malli.md
+      - What else clooq checks: guides/checks.md
+  - Schema & code generation:
+      - Code generation and the snapshot: schema/code-generation.md
+      - The drift check: schema/drift-check.md
+  - Design notes:
+      - Design principles: design/principles.md
+      - Performance: design/performance.md
+      - Compared with Korma: design/korma.md
+      - JSONB support: design/jsonb.md
+  - Reference:
+      - Namespaces: reference/namespaces.md
+  - Project:
+      - Development: project/development.md
+      - Releasing: project/releasing.md
+      - Changelog: project/changelog.md
+      - Roadmap: project/roadmap.md
+      - License: project/license.md

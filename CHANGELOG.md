@@ -6,6 +6,14 @@ All notable changes to clooq are documented here. The format follows
 
 ## [Unreleased]
 
+### Documentation
+
+- The documentation is now structured for a site: MkDocs with the Material theme,
+  generated from `docs/` and published to GitHub Pages
+  (<https://shevchuk.github.io/clooq/>) by `.github/workflows/docs.yml`. The README
+  is a landing page; the long-form content moved from it (and from `clooq.malli.md`
+  and `clooq.jsonb.md`) into `docs/`, with `mkdocs.yml` holding the navigation.
+
 ## [0.0.2] - 2026-12-10
 
 ### Added

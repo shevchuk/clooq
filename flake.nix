@@ -13,6 +13,7 @@
         jdk = pkgs.jdk21;
         clojure = pkgs.clojure.override { inherit jdk; };
         postgresql = pkgs.postgresql_17;
+        docs = pkgs.python3.withPackages (ps: [ ps.mkdocs ps.mkdocs-material ]);
 
         # Local throwaway PostgreSQL cluster in ./.pg (no docker, no root).
         pg-up = pkgs.writeShellScriptBin "pg-up" ''
@@ -37,7 +38,8 @@
       {
         devShells.default = pkgs.mkShell {
           packages = [ jdk clojure pkgs.clj-kondo postgresql pg-up pg-down
-                       pkgs.plantuml pkgs.graphviz ];
+                       pkgs.plantuml pkgs.graphviz
+                       docs ];
 
           shellHook = ''
             export JAVA_HOME=${jdk}

@@ -237,7 +237,8 @@ real rows, document an endpoint, or generate test data.
 
 ## Where to go from here
 
-- The [README](../README.md) has a tutorial, a cookbook of SQL next to its clooq form, and a
-  guide to [moving from HoneySQL](../README.md#moving-from-honeysql-to-clooq).
-- [`clooq.malli.md`](../clooq.malli.md) explains the Malli side in detail.
-- [`architecture.svg`](architecture.svg) is the picture of the build-time and run-time flow.
+- The [tutorial](../tutorial/index.md) walks through queries step by step, the
+  [cookbook](../cookbook/index.md) puts SQL next to its clooq form, and
+  [moving from HoneySQL](../migrating-from-honeysql.md) converts an existing project.
+- [Malli](../guides/malli.md) explains the Malli side in detail.
+- [architecture.svg](../architecture.svg) is the picture of the build-time and run-time flow.

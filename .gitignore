@@ -5,6 +5,7 @@
 target/
 .pg/
 .direnv/
+site/
 *.~undo-tree~
 
 # local release helper (reads Clojars credentials from ~/.clojars)
